@@ -9,9 +9,10 @@ const logs = require('./logService');
 //   /asientos { idViaje }                         asientos libres (cama / semicama)
 //   /promociones {}                               precios promo efectivo
 //   /reservar { telefonoWhatsApp, userIdChat, nombreContacto, dniContacto, observaciones, promoEfectivo, asientos: [...] }
-//   /menuReserva { userIdChat }                    menú de WhatsApp Flows (flowId, flowToken, textos); ok false = seguir por chat
-// Con el menú el cliente arma la reserva solo: Meta llama directo al endpoint del sistema en cada pantalla y al final
-// llega un mensaje interactive nfm_reply con la reserva (webhookController.procesarRespuestaMenu).
+//   /linkCompra { userIdChat }                     link de compra online (url + textos); ok false = seguir por chat
+//   /linkMiPasaje { userIdChat, numeroPasaje }     link de "Mi pasaje" (la página pide el DNI; nunca trae datos del pasaje)
+// Los dos links salen como un botón de WhatsApp (interactive cta_url) con los textos que arma el sistema: con el link de
+// compra el cliente arma su pasaje y lo paga solo con Mercado Pago; el sistema le avisa por este chat cuando queda pago.
 // Después de reservar, el código (no Claude) manda MENSAJE_DERIVACION y pausa el
 // chat: sigue una persona del negocio (la que el sistema asignó), que cobra y
 // carga el pasaje. El sistema reactiva el bot en el chat al vender o liberar.
@@ -25,9 +26,18 @@ const MENSAJE_DERIVACION_SIN_ASIGNAR = '¡Perfecto, {nombre}! Ya te guardé el l
 
 const tools = [
   {
-    name: 'abrir_menu_reserva',
-    description: 'Le manda al cliente el menú de reserva de WhatsApp: un botón que abre un formulario donde elige el viaje, las fechas, el precio (con y sin PROMO EFECTIVO), los asientos y carga nombre y DNI, y la reserva se hace sola. Llamala apenas el cliente quiere viajar, sacar, comprar o reservar un pasaje, o pregunta qué viajes o fechas hay para viajar. Después de llamarla no escribas nada: el sistema manda el botón con su texto. Si devuelve que el menú no está disponible, seguí la venta por chat como siempre.',
+    name: 'enviar_link_compra',
+    description: 'Le manda al cliente el botón para COMPRAR su pasaje online: elige el viaje, las fechas, los asientos, carga sus datos y paga con Mercado Pago (tarjeta de crédito, débito, dinero en cuenta o QR); al pagar le llega el pasaje y la factura. Llamala apenas el cliente quiere viajar, sacar, comprar o reservar un pasaje. Después de llamarla no escribas nada: el sistema manda el botón con su texto. Si devuelve que no está disponible, seguí la venta por chat como siempre.',
     input_schema: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'enviar_link_mi_pasaje',
+    description: 'Le manda al cliente el botón para VER un pasaje que ya compró (viaje, horario, asiento, paradas, PDF del pasaje y factura). La página le pide su DNI. Usala cuando pregunta por su pasaje, su horario, su asiento, el PDF o la factura de un pasaje comprado. Necesita el número de pasaje: si no lo dio, pedíselo antes (está en el ticket o en el mensaje de la compra) y no la llames sin él. Después de llamarla no escribas nada.',
+    input_schema: {
+      type: 'object',
+      properties: { numeroPasaje: { type: 'string', description: 'Número de pasaje tal como lo dio el cliente (solo dígitos)' } },
+      required: ['numeroPasaje'],
+    },
   },
   {
     name: 'buscar_viajes',
@@ -175,15 +185,29 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
     }
   }
 
-  if (block.name === 'abrir_menu_reserva') {
-    if (turno.menu) return 'El menú ya sale en esta respuesta: no escribas nada más.';
+  if (block.name === 'enviar_link_compra' || block.name === 'enviar_link_mi_pasaje') {
+    if (turno.boton) return 'El botón ya sale en esta respuesta: no escribas nada más.';
+    const esCompra = block.name === 'enviar_link_compra';
+    const numeroPasaje = String(input.numeroPasaje ?? '').replace(/\D/g, '').slice(0, 10);
+    if (!esCompra && !numeroPasaje) return 'Falta el número de pasaje: pedíselo al cliente (está en el ticket o en el mensaje de la compra).';
     try {
-      const r = await llamarApi(negocio, '/menuReserva', { userIdChat: userId });
-      if (!r.ok || !r.flowId || !r.flowToken) return 'El menú de reserva no está disponible ahora: seguí la venta por chat como siempre, sin mencionar el menú.';
-      turno.menu = { flowId: r.flowId, flowToken: r.flowToken, pantalla: r.pantalla, encabezado: texto(r.encabezado, 60), cuerpo: texto(r.cuerpo, 1000) || 'Tocá el botón para reservar tu pasaje.', boton: texto(r.boton, 20) || 'Reservar pasaje' };
-      return 'Menú listo: el sistema le manda el botón al cliente. No escribas nada más.';
+      const r = await llamarApi(negocio, esCompra ? '/linkCompra' : '/linkMiPasaje', esCompra ? { userIdChat: userId } : { userIdChat: userId, numeroPasaje });
+      const url = /^https:\/\//.test(String(r.url || '')) ? r.url : '';
+      if (!r.ok || !url) {
+        return esCompra
+          ? 'La compra online no está disponible ahora: seguí la venta por chat como siempre, sin mencionar el link.'
+          : `No se pudo armar el link: ${String(r.error || 'el sistema lo rechazó').replace(/\.+$/, '')}.`;
+      }
+      turno.boton = {
+        url,
+        encabezado: texto(r.encabezado, 60),
+        cuerpo: texto(r.cuerpo, 1000) || (esCompra ? 'Tocá el botón para comprar tu pasaje.' : 'Tocá el botón para ver tu pasaje.'),
+        boton: texto(r.boton, 20) || (esCompra ? 'Comprar pasaje' : 'Ver mi pasaje'),
+        tipo: esCompra ? 'compra' : 'mi_pasaje',
+      };
+      return 'Botón listo: el sistema se lo manda al cliente. No escribas nada más.';
     } catch (err) {
-      return errorInterno('abrir el menú de reserva', err);
+      return errorInterno(esCompra ? 'armar el link de compra' : 'armar el link del pasaje', err);
     }
   }
 
