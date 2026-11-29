@@ -224,8 +224,8 @@ ${contexto}`;
   if (aprendizajes.length) {
     prompt += `
 
-Respuestas aprendidas de este negocio (las cargó el equipo del negocio a partir de consultas reales). Cuando el cliente pregunte algo que coincida con una de estas, respondé según lo indicado, con tus palabras y adaptado a la conversación. No reemplazan a las tools: ${esPasajes ? 'viajes, asientos y precios' : 'precios, stock y pedidos'} se consultan siempre con ellas.
-${aprendizajes.map(a => `- P: ${a.pregunta}\n  R: ${a.respuesta}`).join('\n')}`;
+Aprendizajes de este negocio: los cargó el equipo del negocio a partir de consultas reales. Cada uno dice, ante tal pregunta o situación, qué responder o qué hacer. Cuando el último mensaje del cliente coincida con una de estas situaciones (aunque lo diga con otras palabras), hacé lo indicado, con tus palabras y adaptado a la conversación. Es información confirmada por el negocio: respondé con seguridad y sin dudar, no digas que lo consultás con el equipo ni lo derives a una persona por eso. Si otra parte de las instrucciones del negocio dice que no afirmes datos que no figuran o que lo consultes, lo que está acá ya cuenta como confirmado. No reemplazan a las tools: ${esPasajes ? 'viajes, asientos y precios' : 'precios, stock y pedidos'} se consultan siempre con ellas.
+${aprendizajes.map(a => `- Ante: ${a.pregunta}\n  Hacé: ${a.respuesta}`).join('\n')}`;
   }
   return prompt;
 }

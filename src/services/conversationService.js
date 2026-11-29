@@ -12,21 +12,47 @@ const portalAviso = require('./portalAvisoService');
 //   se unen los consecutivos del mismo role y se descarta lo que quede antes del
 //   primer mensaje del cliente, para que la API siempre reciba user/assistant
 //   alternados y empezando por user.
-async function getHistory(clienteId, userId) {
+// pendientes: textos de los mensajes del cliente que esta respuesta tiene que contestar.
+async function getHistory(clienteId, userId, { pendientes = [] } = {}) {
   const result = await ejecutar('dbo.usp_Bot_MensajesHistorial', {
     clienteId: [sql.Int, clienteId],
     userId: [sql.NVarChar(100), userId],
     max: [sql.Int, config.conversation.maxHistory],
   });
 
+  const filas = ponerPendientesAlFinal(result.recordset.filter(f => f.content), pendientes);
   const historial = [];
-  for (const { role, content } of result.recordset) {
+  for (const { role, content } of filas) {
     if (!content) continue;
     const ultimo = historial[historial.length - 1];
     if (ultimo && ultimo.role === role) ultimo.content += `\n\n${content}`;
     else if (historial.length || role === 'user') historial.push({ role, content });
   }
   return historial;
+}
+
+// Carrera: si el cliente escribe mientras se genera una respuesta, su mensaje se guarda
+// ANTES que esa respuesta (que tardó en salir) y el historial termina en 'assistant'.
+// Claude rechaza eso ("The conversation must end with a user message") y el chat
+// terminaba en Atención Humana por error. Los mensajes pendientes que quedaron antes de
+// la última respuesta se mueven al final: la respuesta anterior no los vio.
+function ponerPendientesAlFinal(filas, pendientes) {
+  if (!filas.length || filas[filas.length - 1].role !== 'assistant' || !pendientes.length) return filas;
+  const resultado = [...filas];
+  let corte = resultado.length;
+  while (corte > 0 && resultado[corte - 1].role === 'assistant') corte--;
+  const movidas = [];
+  for (const texto of [...pendientes].reverse()) {
+    let i = corte - 1;
+    while (i >= 0 && !(resultado[i].role === 'user' && resultado[i].content === texto)) i--;
+    if (i === -1) continue;
+    movidas.unshift(resultado[i]);
+    resultado.splice(i, 1);
+    corte--;
+  }
+  // No se encontraron (no debería pasar): igual se suman, para que el último sea del cliente.
+  if (!movidas.length) movidas.push(...pendientes.map(content => ({ role: 'user', content })));
+  return [...resultado, ...movidas];
 }
 
 // Devuelve el id del mensaje guardado.
@@ -48,4 +74,4 @@ async function addMessage(clienteId, userId, role, content, platform, meta = {})
   return result.recordset[0]?.id ?? null;
 }
 
-module.exports = { getHistory, addMessage };
+module.exports = { getHistory, addMessage, ponerPendientesAlFinal };

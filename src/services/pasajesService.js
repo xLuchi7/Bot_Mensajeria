@@ -1,4 +1,5 @@
 const logs = require('./logService');
+const { ejecutar: ejecutarSql, sql } = require('./db');
 
 // Perfil 'pasajes' (Clientes.tipoNegocio): negocios que venden pasajes de micro y
 // ya tienen su propio sistema (hoy Aguirre SRL). El bot NO lee ni escribe la base
@@ -137,6 +138,21 @@ function anotarFoto(clienteId, userId, idViaje) {
   if (fotosEnviadas.size > 5000) fotosEnviadas.delete(fotosEnviadas.keys().next().value);
 }
 
+// Estado del chat en el Portal / ERP (usp_Portal_ChatsListar): este perfil no usa ConsultasArticulo ni Pedidos, así
+// que cada tool que salió bien queda en ConsultasPasaje: reservar_pasajes = "pedido" (Pasaje Reservado), el resto =
+// "intencion". Nunca frena ni rompe la respuesta.
+function registrarConsulta(clienteId, userId, herramienta, detalle) {
+  ejecutarSql('dbo.usp_Bot_ConsultaPasajeRegistrar', {
+    clienteId: [sql.Int, clienteId],
+    userId: [sql.NVarChar(100), userId],
+    herramienta: [sql.NVarChar(40), herramienta],
+    detalle: [sql.NVarChar(200), texto(detalle, 200)],
+  }).catch(err => {
+    if (/Could not find stored procedure/i.test(err.message)) console.warn('[pasajes] Falta usp_Bot_ConsultaPasajeRegistrar (correr el SQL nuevo)');
+    else console.error('[pasajes] Error al registrar la consulta:', err.message);
+  });
+}
+
 // Devuelve el texto para Claude. Si la reserva salió, deja los datos en turno.derivacion.
 // fotos: la cola de imágenes de la respuesta (claudeService); ver_asientos suma la foto del mapa si la API la manda (imagenUrl).
 async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
@@ -145,6 +161,7 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
   if (block.name === 'buscar_viajes') {
     try {
       const r = await llamarApi(negocio, '/viajes', { texto: texto(input.texto, 60), fechaDesde: texto(input.fechaDesde, 10), fechaHasta: texto(input.fechaHasta, 10) });
+      registrarConsulta(clienteId, userId, 'buscar_viajes', [input.texto, input.fechaDesde, input.fechaHasta].filter(Boolean).join(' '));
       if (!r.viajes?.length) return 'No hay viajes disponibles con ese filtro y en esas fechas. Probá otras fechas o sin filtro.';
       return recortar(JSON.stringify(r.viajes) + (r.hayMas ? '\n(Hay más viajes: estos son los primeros. Si no está el que busca, pedí la fecha o el destino.)' : ''));
     } catch (err) {
@@ -158,6 +175,7 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
     try {
       const r = await llamarApi(negocio, '/asientos', { idViaje });
       if (!r.ok) return 'Ese viaje ya no está disponible para reservar. Buscá los viajes de nuevo.';
+      registrarConsulta(clienteId, userId, 'ver_asientos', `idViaje ${idViaje}`);
       // Foto del mapa de asientos (la genera el sistema del Cliente): sale por WhatsApp justo antes del texto, una vez por viaje
       const imagenUrl = /^https:\/\//.test(String(r.imagenUrl || '')) ? r.imagenUrl : '';
       const yaEnviada = fotoReciente(clienteId, userId, idViaje);
@@ -178,6 +196,7 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
   if (block.name === 'ver_promociones') {
     try {
       const r = await llamarApi(negocio, '/promociones', {});
+      registrarConsulta(clienteId, userId, 'ver_promociones', '');
       if (!r.promociones?.length) return 'No hay promociones cargadas en el sistema para los próximos viajes.';
       return recortar(JSON.stringify({ promociones: r.promociones, nota: r.nota }));
     } catch (err) {
@@ -192,6 +211,7 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
     if (!esCompra && !numeroPasaje) return 'Falta el número de pasaje: pedíselo al cliente (está en el ticket o en el mensaje de la compra).';
     try {
       const r = await llamarApi(negocio, esCompra ? '/linkCompra' : '/linkMiPasaje', esCompra ? { userIdChat: userId } : { userIdChat: userId, numeroPasaje });
+      if (esCompra) registrarConsulta(clienteId, userId, 'enviar_link_compra', r.ok ? 'link enviado' : 'compra online no disponible');
       const url = /^https:\/\//.test(String(r.url || '')) ? r.url : '';
       if (!r.ok || !url) {
         return esCompra
@@ -233,6 +253,7 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
       });
       if (!r.ok) return `No se pudo reservar: ${String(r.error || 'el sistema lo rechazó').replace(/\.+$/, '')}. Explicale al cliente y ofrecele otra opción (otro asiento u otro viaje).`;
       turno.derivacion = { ...r, nombreContacto: texto(input.nombreContacto, 150) };
+      registrarConsulta(clienteId, userId, 'reservar_pasajes', `Reserva ${r.idReserva}`);
       logs.info('reserva_bot_creada', { clienteId, userId, detalle: { idReserva: r.idReserva, asignadaA: r.asignadaA, estado: r.estado, asientos: r.asientos } });
       return `Reserva N° ${r.idReserva} creada. No escribas nada más: el sistema le avisa al cliente.`;
     } catch (err) {

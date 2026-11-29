@@ -5,6 +5,7 @@ const meta = require('../services/metaService');
 const cliente = require('../services/clienteService');
 const conversation = require('../services/conversationService');
 const logs = require('../services/logService');
+const email = require('../services/emailService');
 
 // Endpoints que usa Portal_Mensajeria. El token de WhatsApp vive solo acá: el
 // Portal no habla con Meta, le pide al bot que mande el mensaje.
@@ -22,18 +23,20 @@ function igualesSeguro(esperado, recibido) {
 
 // Dos llaves: PORTAL_API_TOKEN (el Portal, cualquier Cliente) o el apiExternaToken de
 // UN Cliente (su sistema propio, ej. AguirreSRL), que solo sirve para ese clienteId.
+// Devuelve 'portal', 'cliente' o null.
 async function autorizado(req) {
   const recibido = (req.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  if (igualesSeguro(config.portal.apiToken, recibido)) return true;
+  if (igualesSeguro(config.portal.apiToken, recibido)) return 'portal';
   const clienteId = parseInt(req.body?.clienteId, 10);
-  if (!clienteId || !recibido) return false;
+  if (!clienteId || !recibido) return null;
   const negocio = await cliente.getNegocio(clienteId);
-  return igualesSeguro(negocio.apiExternaToken, recibido);
+  return igualesSeguro(negocio.apiExternaToken, recibido) ? 'cliente' : null;
 }
 
 router.use(async (req, res, next) => {
   try {
-    if (!(await autorizado(req))) {
+    req.llave = await autorizado(req);
+    if (!req.llave) {
       return res.status(config.portal.apiToken ? 401 : 503).json({ ok: false, error: config.portal.apiToken ? 'no_autorizado' : 'sin_configurar' });
     }
   } catch (err) {
@@ -90,11 +93,17 @@ router.post('/enviar', async (req, res) => {
   }
 });
 
-// POST /portal/plantilla { clienteId, userId, plantilla, idioma, parametros, texto, enviadoPor }
+// POST /portal/plantilla { clienteId, userId, plantilla, idioma, parametros, texto, enviadoPor, nuevoChat }
 // Avisos automáticos del Portal (pedido despachado, pago recibido…) fuera de la
 // ventana de 24 h: van como plantilla aprobada por Meta. `texto` es cómo quedó
 // el mensaje armado, para guardarlo en Mensajes y que se vea en el chat.
+// nuevoChat = true (solo con PORTAL_API_TOKEN): también a números que nunca le
+// escribieron al negocio, ej. el link de un carrito abandonado de Shopify.
 router.post('/plantilla', async (req, res) => {
+  const nuevoChat = req.body?.nuevoChat === true && req.llave === 'portal';
+  if (nuevoChat && !/^\d{8,15}$/.test(String(req.body?.userId || ''))) {
+    return res.status(400).json({ ok: false, error: 'datos_invalidos' });
+  }
   const clienteId = parseInt(req.body?.clienteId, 10);
   const userId = typeof req.body?.userId === 'string' ? req.body.userId : '';
   const plantilla = typeof req.body?.plantilla === 'string' ? req.body.plantilla.trim() : '';
@@ -113,7 +122,7 @@ router.post('/plantilla', async (req, res) => {
     if (!datos.whatsappPhoneNumberId) return res.status(409).json({ ok: false, error: 'sin_numero' });
 
     // Igual que /enviar: solo a personas que ya le escribieron a este Cliente.
-    if ((await cliente.minutosDesdeCliente(clienteId, userId)) == null) return res.status(404).json({ ok: false, error: 'chat_inexistente' });
+    if (!nuevoChat && (await cliente.minutosDesdeCliente(clienteId, userId)) == null) return res.status(404).json({ ok: false, error: 'chat_inexistente' });
 
     try {
       await meta.sendWhatsAppTemplate(datos.whatsappPhoneNumberId, userId, plantilla, idioma, parametros);
@@ -130,6 +139,25 @@ router.post('/plantilla', async (req, res) => {
     console.error('[portal] Error enviando plantilla:', err.message);
     res.status(500).json({ ok: false, error: 'error_interno' });
   }
+});
+
+// POST /portal/email { clienteId, para, asunto, html, texto, remitente, responderA }
+// Mails que arma el Portal (ej. recuperación de carritos abandonados). Sale de la
+// cuenta de Gmail del bot (GMAIL_USER) con el nombre del negocio. Solo el Portal.
+router.post('/email', async (req, res) => {
+  if (req.llave !== 'portal') return res.status(403).json({ ok: false, error: 'no_autorizado' });
+  const clienteId = parseInt(req.body?.clienteId, 10);
+  const { para, asunto, html, texto, remitente, responderA } = req.body || {};
+  if (!clienteId || typeof para !== 'string' || typeof asunto !== 'string' || typeof html !== 'string' || html.length > 500000) {
+    return res.status(400).json({ ok: false, error: 'datos_invalidos' });
+  }
+  const r = await email.enviarEmail({ para, asunto, html, texto: typeof texto === 'string' ? texto : '', remitente, responderA });
+  if (!r.ok) {
+    logs.warn('email_portal_error', { clienteId, detalle: { para, asunto, error: r.error, mensaje: r.detalle } });
+    return res.status(r.error === 'email_sin_configurar' ? 503 : r.error === 'email_invalido' ? 400 : 502).json({ ok: false, error: r.error, detalle: r.detalle });
+  }
+  logs.info('email_portal_enviado', { clienteId, detalle: { para, asunto } });
+  res.json({ ok: true });
 });
 
 module.exports = router;

@@ -258,7 +258,7 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   const inicio = Date.now();
   // Los pendientes de la noche no tienen el id de WhatsApp (no se guarda en Mensajes).
   if (ultimo) await meta.sendTypingIndicator(phoneNumberId, ultimo.waMessageId);
-  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario });
+  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, pendientes: lote.map(m => m.texto) });
   if (respuesta === null) return;
   // Derivación de una venta (pasajes): el mensaje es siempre el mismo y sale al instante; se
   // espera un poco con el "escribiendo..." prendido para que no parezca automático.
@@ -372,7 +372,7 @@ function reclamoAutoPermitido(clienteId, userId) {
 // Devuelve { text, fotos, revisionHumana } a enviar, o null si el bot se apagó mientras se generaba.
 // El mensaje del cliente ya está guardado (procesarMensajeWhatsApp). `text` son
 // los mensajes juntados, para las detecciones; Claude los ve en el historial.
-async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false } = {}) {
+async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false, pendientes = [] } = {}) {
   // Pide una persona o está insultando (y en pasajes, cualquier reclamo): sin pasar por
   // Claude, se pausa el chat y se le pide que espere (ver revisionService).
   const negocio = await cliente.getNegocio(clienteId);
@@ -385,7 +385,7 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
   }
 
   try {
-    const history = recortarHistorial(await conversation.getHistory(clienteId, userId));
+    const history = recortarHistorial(await conversation.getHistory(clienteId, userId, { pendientes }));
     marcarLeido?.();
     console.log(`[claude] Calling API for ${platform} user ${userId} (history: ${history.length} msgs)`);
     const { text: reply, fotos, inputTokens, outputTokens, costoUsd, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario });

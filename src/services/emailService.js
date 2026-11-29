@@ -145,4 +145,29 @@ async function enviarNotificacionPedido(email, pedidoId, items, total) {
   }
 }
 
-module.exports = { enviarNotificacionPedido };
+// Mail armado por Portal_Mensajeria (ej. recuperación de carritos abandonados de
+// Shopify), a nombre del negocio: sale de la cuenta de Gmail del bot con el
+// nombre de la tienda como remitente, y las respuestas van al email del negocio.
+// Devuelve { ok } o { ok: false, error, detalle }.
+async function enviarEmail({ para, asunto, html, texto, remitente, responderA }) {
+  if (!transporter) return { ok: false, error: 'email_sin_configurar' };
+  if (!ES_UN_EMAIL.test(String(para || '').trim())) return { ok: false, error: 'email_invalido' };
+  const nombre = String(remitente || 'Bot Mensajería').replace(/["\r\n<>]/g, '').slice(0, 100);
+  const replyTo = responderA && ES_UN_EMAIL.test(String(responderA).trim()) ? String(responderA).trim() : undefined;
+  try {
+    const info = await transporter.sendMail({
+      from: `"${nombre}" <${config.email.gmailUser}>`,
+      to: String(para).trim(),
+      replyTo,
+      subject: String(asunto || '').replace(/[\r\n]/g, ' ').slice(0, 200),
+      html,
+      text: texto || undefined,
+    });
+    return { ok: true, messageId: info.messageId };
+  } catch (err) {
+    console.error('[email] Error al enviar mail del portal:', err.message);
+    return { ok: false, error: 'email_error', detalle: err.message };
+  }
+}
+
+module.exports = { enviarNotificacionPedido, enviarEmail };
