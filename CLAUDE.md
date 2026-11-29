@@ -40,6 +40,7 @@ Copy `.env.example` to `.env` and fill in all values before running. Key variabl
 | `MAX_HISTORY` | Messages kept per user session (default: 20) |
 | `DB_SERVER` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` / `DB_PORT` | Azure SQL connection for conversation history |
 | `GMAIL_USER` / `GMAIL_APP_PASSWORD` | Gmail account + App Password used to email a Cliente when a Pedido is created |
+| `GMAIL_CUENTAS_CLIENTES` | Optional JSON `{"<clienteId>": {"user", "pass"}}`: per-Cliente Gmail (App Password) for Portal mails (`/portal/email`, abandoned carts) instead of `GMAIL_USER` |
 | `PORTAL_API_TOKEN` | Shared secret for `/portal/*` (Portal_Mensajeria sends hand-written replies through `POST /portal/enviar`); must match the Portal's `BOT_API_TOKEN` |
 | `PORTAL_URL` | Optional, Portal base URL (no trailing `/`). `portalAvisoService.avisar()` posts to `{PORTAL_URL}/api/interno/eventos` (same token) after writing messages, escalations, orders or human-review flags, so the Portal updates live. Fire-and-forget: never blocks or breaks the bot |
 
@@ -55,6 +56,7 @@ src/
                                     (whatsapp_business_account / instagram / page)
   services/
     claudeService.js              Builds the system prompt (prompts/base.txt + Clientes.contextoNegocio) and runs the tool-use loop for buscar_articulos / ver_productos_disponibles (in-stock catalog for a generic "pasame info", reuses usp_Bot_ArticulosBuscar with an empty word, drops 0-stock rows) / enviar_fotos_articulo (queues Articulos.imagenes URLs; the controller sends them as WhatsApp images right before the text reply) / escalar_a_humano / crear_pedido / buscar_pedidos_cliente
+    formatoWhatsApp.js            aWhatsApp(): converts Claude's Markdown (**bold**, # headings, tables, [text](url), * bullets) to WhatsApp format (*bold*, "- " bullets); applied to every Claude reply in generateResponse before it is saved and sent
     metaService.js                sendWhatsAppMessage / sendInstagramMessage / sendFacebookMessage / sendTypingIndicator (axios with 15 s timeout)
     horarioService.js             Business hours per Cliente (Clientes.horarioBotDesde/Hasta, Argentina time, NULL = 24 h; usp_Bot_ClientesHorario, cached 30 s). Off hours the message is saved but not answered; every 30 s it checks for a new opening (and once on startup) and feeds the chats with unanswered messages since the closing (usp_Bot_PendientesFueraDeHorario: after the last assistant row, bot active, no human review, max 24 h) into colaChatService, so the reply reads the whole history once
     colaChatService.js            Per-chat queue: debounce + batch consecutive messages, serial per chat, global concurrency cap, per-number rate limit

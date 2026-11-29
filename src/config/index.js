@@ -46,5 +46,12 @@ module.exports = {
   email: {
     gmailUser: process.env.GMAIL_USER,
     gmailAppPassword: process.env.GMAIL_APP_PASSWORD,
+    // GMAIL_CUENTAS_CLIENTES (opcional): cuenta de Gmail propia por Cliente para
+    // los mails que arma el Portal (carritos abandonados), en vez de GMAIL_USER.
+    // JSON: {"<clienteId>": {"user": "x@gmail.com", "pass": "<app password>"}}
+    cuentasClientes: (() => {
+      try { return JSON.parse(process.env.GMAIL_CUENTAS_CLIENTES || '{}'); }
+      catch { console.error('[config] GMAIL_CUENTAS_CLIENTES no es un JSON válido, se ignora.'); return {}; }
+    })(),
   },
 };

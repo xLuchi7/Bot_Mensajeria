@@ -145,18 +145,32 @@ async function enviarNotificacionPedido(email, pedidoId, items, total) {
   }
 }
 
+// Cuentas de Gmail propias por Cliente (GMAIL_CUENTAS_CLIENTES): un transporter
+// por cuenta, creado la primera vez que se usa.
+const transportersCliente = new Map();
+function cuentaDe(clienteId) {
+  const c = config.email.cuentasClientes?.[String(clienteId)];
+  if (!c?.user || !c?.pass) return { transporter, user: config.email.gmailUser };
+  if (!transportersCliente.has(c.user)) {
+    transportersCliente.set(c.user, nodemailer.createTransport({ service: 'gmail', auth: { user: c.user, pass: c.pass } }));
+  }
+  return { transporter: transportersCliente.get(c.user), user: c.user };
+}
+
 // Mail armado por Portal_Mensajeria (ej. recuperación de carritos abandonados de
-// Shopify), a nombre del negocio: sale de la cuenta de Gmail del bot con el
-// nombre de la tienda como remitente, y las respuestas van al email del negocio.
+// Shopify), a nombre del negocio: sale de la cuenta de Gmail del Cliente si tiene
+// una en GMAIL_CUENTAS_CLIENTES, si no de la del bot, con el nombre de la tienda
+// como remitente, y las respuestas van al email del negocio.
 // Devuelve { ok } o { ok: false, error, detalle }.
-async function enviarEmail({ para, asunto, html, texto, remitente, responderA }) {
+async function enviarEmail({ clienteId, para, asunto, html, texto, remitente, responderA }) {
+  const { transporter, user } = cuentaDe(clienteId);
   if (!transporter) return { ok: false, error: 'email_sin_configurar' };
   if (!ES_UN_EMAIL.test(String(para || '').trim())) return { ok: false, error: 'email_invalido' };
   const nombre = String(remitente || 'Bot Mensajería').replace(/["\r\n<>]/g, '').slice(0, 100);
   const replyTo = responderA && ES_UN_EMAIL.test(String(responderA).trim()) ? String(responderA).trim() : undefined;
   try {
     const info = await transporter.sendMail({
-      from: `"${nombre}" <${config.email.gmailUser}>`,
+      from: `"${nombre}" <${user}>`,
       to: String(para).trim(),
       replyTo,
       subject: String(asunto || '').replace(/[\r\n]/g, ' ').slice(0, 200),

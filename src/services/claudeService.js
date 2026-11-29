@@ -12,6 +12,7 @@ const logs = require('./logService');
 const pasajes = require('./pasajesService');
 const linkCompra = require('./linkCompraService');
 const { costoUsd } = require('../config/precios');
+const { aWhatsApp } = require('./formatoWhatsApp');
 
 const client = new Anthropic({ apiKey: config.anthropic.apiKey });
 const BASE_PROMPT = fs.readFileSync(path.join(__dirname, '../../prompts/base.txt'), 'utf8');
@@ -434,8 +435,12 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
     { type: 'text', text: await buildSystemPrompt(clienteId, negocio, checkout), cache_control: { type: 'ephemeral' } },
     { type: 'text', text: momentoActual({ fueraDeHorario }) },
   ];
-  // Si se generó un link de compra, va pegado al final del mensaje que se manda.
-  const final = texto => (turno.linkCompra ? conLink(texto, turno.linkCompra) : texto);
+  // Markdown de Claude → formato de WhatsApp (formatoWhatsApp). Si se generó un link de
+  // compra, va pegado al final del mensaje que se manda.
+  const final = (texto) => {
+    const formateado = aWhatsApp(texto);
+    return turno.linkCompra ? conLink(formateado, turno.linkCompra) : formateado;
+  };
   // inputTokens = todo lo que entró (sin caché + leído de caché + escrito en caché),
   // así en Mensajes se ve el tamaño real del prompt.
   let inputTokens = 0;
