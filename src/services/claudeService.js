@@ -186,11 +186,20 @@ function toolsDe(negocio, checkout) {
   return checkout ? toolsLinkCompra : tools;
 }
 
+// Cómo leer el historial (conversationService): va en el prompt fijo de todos los Clientes, después del base.
+const NOTA_HISTORIAL = `
+
+Cómo leer la conversación:
+- Los mensajes del cliente traen al principio la fecha y hora en que llegaron, así: [vie 28/11 14:32]. Esas marcas las pone el sistema: nunca las escribas vos en tus respuestas.
+- Todo el historial es contexto: usalo para entender quién es, qué pidió antes y qué se le contestó (también lo que le respondió una persona del equipo). Pero respondé SOLO el último mensaje del cliente (o los últimos que mandó seguidos).
+- Si aparece "(Mensajes anteriores del cliente que quedaron sin respuesta...)", esos son solo contexto: no los contestes uno por uno ni retomes preguntas viejas; respondé lo que dice el mensaje nuevo, y usá lo anterior solo si el nuevo se refiere a eso.
+- Mirá las fechas: si pasaron horas o días desde lo último que se habló, es una conversación nueva. No retomes una venta, una pregunta o un tema viejo salvo que el cliente lo nombre de nuevo.`;
+
 // Día, hora y saludo en hora de Argentina (UTC-3 fijo, sin horario de verano). Va en un
 // bloque aparte del system prompt, después del punto de caché: el prompt fijo (y las tools)
 // se siguen leyendo de caché aunque cambie la hora. Solo la hora (no los minutos): dentro
 // de la misma hora el bloque es igual y también se reusa la caché de la conversación.
-function momentoActual({ fueraDeHorario = false } = {}) {
+function momentoActual({ fueraDeHorario = false, reactivado = false } = {}) {
   const ahora = new Date(Date.now() - 3 * 60 * 60 * 1000);
   const dia = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'][ahora.getUTCDay()];
   const dos = n => String(n).padStart(2, '0');
@@ -199,6 +208,9 @@ function momentoActual({ fueraDeHorario = false } = {}) {
   let texto = `Momento actual (Argentina): ${dia} ${dos(ahora.getUTCDate())}/${dos(ahora.getUTCMonth() + 1)}/${ahora.getUTCFullYear()}, entre las ${dos(hora)}:00 y las ${dos(hora)}:59. Usalo para entender "hoy", "mañana", "el viernes", etc. Si saludás, decí "${saludo}".`;
   if (fueraDeHorario) {
     texto += ' Los últimos mensajes del cliente llegaron fuera del horario de atención y recién ahora se le responden: respondé todo lo que preguntó (podés disculparte en pocas palabras por la demora).';
+  }
+  else if (reactivado) {
+    texto += ' El bot estuvo apagado y recién ahora se le responde al cliente: leé la conversación y contestá solo su último mensaje (si pasó un rato, podés disculparte en pocas palabras por la demora). Si ese mensaje solo cierra la charla (gracias, ok, listo), respondé corto y cordial.';
   }
   return texto;
 }
@@ -214,7 +226,7 @@ async function buildSystemPrompt(clienteId, negocio, checkout) {
     }),
   ]);
 
-  let prompt = esPasajes ? PROMPT_PASAJES : checkout ? seccionPedidosPorLink(BASE_PROMPT) : BASE_PROMPT;
+  let prompt = (esPasajes ? PROMPT_PASAJES : checkout ? seccionPedidosPorLink(BASE_PROMPT) : BASE_PROMPT) + NOTA_HISTORIAL;
   if (contexto) {
     prompt += `
 
@@ -435,7 +447,7 @@ async function correrTool(clienteId, userId, block, fotos, turno) {
  * @param {Array<{role: string, content: string}>} messages
  * @returns {Promise<{text: string, fotos: Array<{nombre: string, urls: string[]}>, inputTokens: number, outputTokens: number, costoUsd: number|null, escalado: boolean, pedidoCreado: boolean, consultoPedidos: boolean, revisionHumana: {tipo: string, motivo: string} | null}>}
  */
-async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false } = {}) {
+async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false, reactivado = false } = {}) {
   const conversationMessages = [...messages];
   const fotos = [];
   const negocio = await cliente.getNegocio(clienteId);
@@ -445,7 +457,7 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
   // [prompt fijo con punto de caché, momento actual]: ver momentoActual().
   const systemPrompt = [
     { type: 'text', text: await buildSystemPrompt(clienteId, negocio, checkout), cache_control: { type: 'ephemeral' } },
-    { type: 'text', text: momentoActual({ fueraDeHorario }) },
+    { type: 'text', text: momentoActual({ fueraDeHorario, reactivado }) },
   ];
   // Markdown de Claude → formato de WhatsApp (formatoWhatsApp). Si se generó un link de
   // compra, va pegado al final del mensaje que se manda.

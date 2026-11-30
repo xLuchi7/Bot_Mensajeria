@@ -233,7 +233,7 @@ async function procesarMensajeWhatsApp(clienteId, phoneNumberId, msg, contacts) 
     logs.conContexto({ clienteId, userId }, () => responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido)));
 }
 
-// A la hora de apertura: los mensajes que llegaron con el negocio cerrado entran a la cola
+// A la hora de apertura (o al encender el bot): los mensajes que quedaron sin responder entran a la cola
 // del chat como si recién llegaran (si en ese momento escribe algo nuevo, se junta todo).
 function responderPendientes(clienteId, phoneNumberId, userId, items) {
   const clave = `${clienteId}:${userId}`;
@@ -255,10 +255,11 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   const text = lote.map(m => m.texto).join('\n');
   const ultimo = lote.findLast(m => m.waMessageId);
   const fueraDeHorario = lote.some(m => m.fueraDeHorario);
+  const reactivado = lote.some(m => m.reactivado);
   const inicio = Date.now();
-  // Los pendientes de la noche no tienen el id de WhatsApp (no se guarda en Mensajes).
+  // Los pendientes de la noche o de cuando el bot estaba apagado no tienen el id de WhatsApp (no se guarda en Mensajes).
   if (ultimo) await meta.sendTypingIndicator(phoneNumberId, ultimo.waMessageId);
-  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, pendientes: lote.map(m => m.texto) });
+  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, reactivado, pendientes: lote.map(m => ({ id: m.id, texto: m.texto })) });
   if (respuesta === null) return;
   // Derivación de una venta (pasajes): el mensaje es siempre el mismo y sale al instante; se
   // espera un poco con el "escribiendo..." prendido para que no parezca automático.
@@ -284,6 +285,7 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
       texto: respuesta.text,
       mensajesJuntados: lote.length,
       fueraDeHorario,
+      reactivado,
       fotos: respuesta.fotos.reduce((n, f) => n + f.urls.length, 0),
       modelo: respuesta.modelo ?? null,
       inputTokens: respuesta.inputTokens ?? 0,
@@ -372,7 +374,7 @@ function reclamoAutoPermitido(clienteId, userId) {
 // Devuelve { text, fotos, revisionHumana } a enviar, o null si el bot se apagó mientras se generaba.
 // El mensaje del cliente ya está guardado (procesarMensajeWhatsApp). `text` son
 // los mensajes juntados, para las detecciones; Claude los ve en el historial.
-async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false, pendientes = [] } = {}) {
+async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false, reactivado = false, pendientes = [] } = {}) {
   // Pide una persona o está insultando (y en pasajes, cualquier reclamo): sin pasar por
   // Claude, se pausa el chat y se le pide que espere (ver revisionService).
   const negocio = await cliente.getNegocio(clienteId);
@@ -388,7 +390,7 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
     const history = recortarHistorial(await conversation.getHistory(clienteId, userId, { pendientes }));
     marcarLeido?.();
     console.log(`[claude] Calling API for ${platform} user ${userId} (history: ${history.length} msgs)`);
-    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario });
+    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado });
     // La reserva ya está hecha en el sistema externo: aunque hayan apagado el bot mientras tanto,
     // el cliente tiene que enterarse de que tiene el lugar guardado.
     if (!derivacion && await seApagoMientrasTanto(clienteId, userId)) return null;

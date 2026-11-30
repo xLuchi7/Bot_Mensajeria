@@ -8,8 +8,8 @@ const { ejecutar: ejecutarSql, sql } = require('./db');
 // viaje, a quién le toca la venta). Endpoints (todos POST + JSON):
 //   /viajes { texto?, fechaDesde?, fechaHasta? }  viajes con lugares libres y precios
 //   /asientos { idViaje }                         asientos libres (cama / semicama)
-//   /promociones {}                               precios promo efectivo
-//   /reservar { telefonoWhatsApp, userIdChat, nombreContacto, dniContacto, observaciones, promoEfectivo, asientos: [...] }
+//   /misPasajes { userIdChat }                    pasajes del número de WhatsApp (todos: oficina, bot u online) + link firmado de Mi pasaje
+//   /reservar { telefonoWhatsApp, userIdChat, nombreContacto, dniContacto, observaciones, asientos: [...] }  (sin PROMO EFECTIVO: el bot vende sin efectivo)
 //   /linkCompra { userIdChat }                     link de compra online (url + textos); ok false = seguir por chat
 //   /linkMiPasaje { userIdChat, numeroPasaje }     link de "Mi pasaje" (la página pide el DNI; nunca trae datos del pasaje)
 //   /paradas {}                                   recorrido y paradas de cada servicio (va siempre en el system prompt)
@@ -33,8 +33,13 @@ const tools = [
     input_schema: { type: 'object', properties: {}, required: [] },
   },
   {
+    name: 'ver_mis_pasajes',
+    description: 'Busca los pasajes que ya compró el cliente por su número de WhatsApp (todos: comprados en la oficina, por este chat u online) y le manda sus datos (pasaje, viaje, fecha, horario y asiento) con un botón para ver el pasaje completo, el PDF y la factura. Usala SIEMPRE primero cuando pregunta por un pasaje que ya compró (cuándo viaja, su horario, su asiento, el PDF, la factura, "mi pasaje"). No necesita datos: el sistema usa el número del chat. Si encuentra, no escribas nada más. Si no encuentra, pedile el número de pasaje y usá enviar_link_mi_pasaje.',
+    input_schema: { type: 'object', properties: {}, required: [] },
+  },
+  {
     name: 'enviar_link_mi_pasaje',
-    description: 'Le manda al cliente el botón para VER un pasaje que ya compró (viaje, horario, asiento, paradas, PDF del pasaje y factura). La página le pide su DNI. Usala cuando pregunta por su asiento, el PDF o la factura de un pasaje comprado (las paradas y terminales contestalas con "Recorridos y paradas", sin esta tool). Necesita el número de pasaje: si no lo dio, pedíselo antes (está en el ticket o en el mensaje de la compra) y no la llames sin él. Después de llamarla no escribas nada.',
+    description: 'Le manda al cliente el botón para VER un pasaje que ya compró (viaje, horario, asiento, paradas, PDF del pasaje y factura). La página le pide su DNI. Usala solo si ver_mis_pasajes no encontró sus pasajes (u otro pasaje que no está a su número) y el cliente pregunta por su asiento, el PDF o la factura de un pasaje comprado (las paradas y terminales contestalas con "Recorridos y paradas", sin esta tool). Necesita el número de pasaje: si no lo dio, pedíselo antes (está en el ticket o en el mensaje de la compra) y no la llames sin él. Después de llamarla no escribas nada.',
     input_schema: {
       type: 'object',
       properties: { numeroPasaje: { type: 'string', description: 'Número de pasaje tal como lo dio el cliente (solo dígitos)' } },
@@ -64,11 +69,6 @@ const tools = [
     },
   },
   {
-    name: 'ver_promociones',
-    description: 'Promociones vigentes del sistema (hoy: precio promo efectivo de ida y vuelta de los próximos viajes). Usala cuando pregunten por promociones, descuentos u ofertas.',
-    input_schema: { type: 'object', properties: {}, required: [] },
-  },
-  {
     name: 'reservar_pasajes',
     description: 'Reserva los asientos en el sistema y le pasa la venta a una persona del equipo, que cobra y emite el pasaje. Llamala ÚNICAMENTE cuando el cliente confirmó explícitamente el resumen (viaje/s, asientos y pasajeros con nombre y DNI) en su último mensaje. Nunca la llames en el mismo mensaje en que proponés el resumen. Después de llamarla no escribas nada: el sistema le manda al cliente el mensaje de que ya tiene el lugar y lo atiende una persona.',
     input_schema: {
@@ -77,7 +77,6 @@ const tools = [
         nombreContacto: { type: 'string', description: 'Nombre de quien escribe (el que compra)' },
         dniContacto: { type: 'string', description: 'DNI de quien compra, si lo dio' },
         observaciones: { type: 'string', description: 'Algo que el equipo tenga que saber (ej: viaja con un bebé)' },
-        promoEfectivo: { type: 'boolean', description: 'true si el cliente eligió la PROMO EFECTIVO (solo ida y vuelta): el importe se guarda con la promo' },
         asientos: {
           type: 'array',
           description: 'Un elemento por asiento y por viaje (ida y vuelta de una persona = 2 elementos)',
@@ -194,14 +193,25 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
     }
   }
 
-  if (block.name === 'ver_promociones') {
+  // Pasajes del número del chat: el sistema arma el texto con los datos (Claude no los reescribe) y el link firmado de Mi pasaje.
+  if (block.name === 'ver_mis_pasajes') {
+    if (turno.boton) return 'El botón ya sale en esta respuesta: no escribas nada más.';
     try {
-      const r = await llamarApi(negocio, '/promociones', {});
-      registrarConsulta(clienteId, userId, 'ver_promociones', '');
-      if (!r.promociones?.length) return 'No hay promociones cargadas en el sistema para los próximos viajes.';
-      return recortar(JSON.stringify({ promociones: r.promociones, nota: r.nota }));
+      const r = await llamarApi(negocio, '/misPasajes', { userIdChat: userId });
+      const url = /^https:\/\//.test(String(r.url || '')) ? r.url : '';
+      if (!r.ok || !r.encontrados || !url) {
+        return 'No hay pasajes guardados con el número de WhatsApp de este chat. Pedile el número de pasaje (está en el ticket o en el mensaje de la compra) y usá enviar_link_mi_pasaje.';
+      }
+      turno.boton = {
+        url,
+        encabezado: texto(r.encabezado, 60),
+        cuerpo: texto(r.cuerpo, 1024),
+        boton: texto(r.boton, 20) || 'Ver mi pasaje',
+        tipo: 'mi_pasaje',
+      };
+      return 'Listo: el sistema le manda sus pasajes con el botón. No escribas nada más.';
     } catch (err) {
-      return errorInterno('consultar las promociones', err);
+      return errorInterno('buscar sus pasajes', err);
     }
   }
 
@@ -244,7 +254,6 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
         nombreContacto: texto(input.nombreContacto, 150),
         dniContacto: texto(input.dniContacto, 20),
         observaciones: texto(input.observaciones, 500),
-        promoEfectivo: input.promoEfectivo === true,
         asientos: asientos.map(a => ({
           idViaje: Number(a.idViaje),
           numeroAsiento: Number(a.numeroAsiento),

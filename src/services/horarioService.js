@@ -6,6 +6,7 @@
 //
 // La "cola" nocturna es la propia tabla Mensajes: no se pierde con un deploy o un reinicio.
 // Si el bot arranca con el negocio abierto, revisa el cierre anterior apenas levanta.
+// También responde lo pendiente cuando encienden el bot (general o en un chat): ver revisarReactivaciones.
 
 const { ejecutar, sql } = require('./db');
 
@@ -99,10 +100,106 @@ async function barrer(clienteId, phoneNumberId, cierreMs, responder) {
   for (const [userId, items] of porChat) responder(clienteId, phoneNumberId, userId, items);
 }
 
+
+// ── Bot encendido: responder lo que quedó pendiente ──
+// Cuando encienden el bot (interruptor general del Cliente, desde el Portal o el ERP) o lo reactivan en un chat
+// (Chats.botActualizadoEn), el bot lee la conversación y responde SOLO lo último que escribió el cliente: la ráfaga de
+// mensajes seguidos del final (como mucho RAFAGA_MS entre uno y otro). Lo anterior sin responder le llega a Claude como
+// contexto (conversationService). Con el negocio cerrado no responde: queda para la apertura (no avanza el "desde").
+// El encendido general se detecta en memoria (estado anterior vs actual): al arrancar el proceso no se barre nada.
+const RAFAGA_MS = 30 * 60 * 1000;
+const SOLAPE_MS = 60 * 1000; // margen entre el reloj de la base y el del proceso (un chat que ya se respondió no vuelve: lo filtra el SP)
+const estadoGeneral = new Map(); // clienteId -> botActivo visto la vuelta anterior
+const desdeChats = new Map(); // clienteId -> Date desde la que se buscan chats reactivados
+const encendidoPendiente = new Set(); // clientes que encendieron el bot y todavía no se barrieron
+let sinProcedureReactivacion = false;
+let revisandoReactivaciones = false;
+
+async function revisarReactivaciones(responder) {
+  if (sinProcedureReactivacion || revisandoReactivaciones) return;
+  revisandoReactivaciones = true;
+  try {
+    await barrerReactivaciones(responder);
+  } finally {
+    revisandoReactivaciones = false;
+  }
+}
+
+async function barrerReactivaciones(responder) {
+  let filas;
+  try {
+    filas = (await ejecutar('dbo.usp_Bot_ClientesEstadoBot', {})).recordset;
+  } catch (err) {
+    if (/Could not find stored procedure/i.test(err.message)) {
+      sinProcedureReactivacion = true;
+      console.warn('[horario] Falta dbo.usp_Bot_ClientesEstadoBot: al encender el bot no se responden los pendientes.');
+    } else {
+      console.error('[horario] No se pudo leer el estado del bot:', err.message);
+    }
+    return;
+  }
+
+  const mapa = await horarios();
+  for (const f of filas) {
+    const clienteId = f.id;
+    const activo = Boolean(f.botActivo);
+    const ahora = new Date(Date.now() - SOLAPE_MS);
+    const antes = estadoGeneral.get(clienteId);
+    estadoGeneral.set(clienteId, activo);
+    if (!desdeChats.has(clienteId)) desdeChats.set(clienteId, ahora);
+    if (antes === false && activo) encendidoPendiente.add(clienteId);
+    // Apagado (o sin número para mandar): lo que pase mientras tanto lo cubre el próximo encendido general.
+    if (!activo || !f.whatsappPhoneNumberId) {
+      encendidoPendiente.delete(clienteId);
+      desdeChats.set(clienteId, ahora);
+      continue;
+    }
+    const h = mapa.get(clienteId);
+    if (h && !estado(h).abierto) continue;
+
+    const todos = encendidoPendiente.has(clienteId);
+    try {
+      const r = await ejecutar('dbo.usp_Bot_PendientesReactivados', {
+        clienteId: [sql.Int, clienteId],
+        todos: [sql.Bit, todos],
+        desde: [sql.DateTime2, desdeChats.get(clienteId)],
+      });
+      desdeChats.set(clienteId, ahora);
+      encendidoPendiente.delete(clienteId);
+      const porChat = new Map();
+      for (const m of r.recordset) {
+        if (!porChat.has(m.userId)) porChat.set(m.userId, []);
+        porChat.get(m.userId).push(m);
+      }
+      if (porChat.size) console.log(`[horario] Cliente ${clienteId}: bot ${todos ? 'encendido' : 'reactivado en chats'}, respondiendo ${porChat.size} chat(s) con mensajes pendientes`);
+      for (const [userId, mensajes] of porChat) {
+        responder(clienteId, f.whatsappPhoneNumberId, userId, ultimaRafaga(mensajes).map(m => ({ id: m.id, texto: m.content, waMessageId: null, reactivado: true })));
+      }
+    } catch (err) {
+      // No se avanza: se reintenta en la próxima vuelta.
+      console.error(`[horario] No se pudieron levantar los pendientes del bot encendido (cliente ${clienteId}):`, err.message);
+    }
+  }
+}
+
+// Los últimos mensajes seguidos (ordenados por id): desde el último hacia atrás mientras no haya un hueco de más de RAFAGA_MS.
+function ultimaRafaga(mensajes) {
+  let inicio = mensajes.length - 1;
+  while (inicio > 0) {
+    const hueco = new Date(mensajes[inicio].createdAt).getTime() - new Date(mensajes[inicio - 1].createdAt).getTime();
+    if (!(hueco <= RAFAGA_MS)) break;
+    inicio--;
+  }
+  return mensajes.slice(Math.max(0, inicio));
+}
+
 function iniciar(responder) {
-  const vuelta = () => revisar(responder).catch(err => console.error('[horario] Error revisando horarios:', err.message));
+  const vuelta = () => revisar(responder)
+    .catch(err => console.error('[horario] Error revisando horarios:', err.message))
+    .then(() => revisarReactivaciones(responder))
+    .catch(err => console.error('[horario] Error revisando el bot encendido:', err.message));
   setTimeout(vuelta, 10 * 1000).unref();
   setInterval(vuelta, REVISAR_CADA_MS).unref();
 }
 
-module.exports = { estaAbierto, iniciar, estado };
+module.exports = { estaAbierto, iniciar, estado, ultimaRafaga };

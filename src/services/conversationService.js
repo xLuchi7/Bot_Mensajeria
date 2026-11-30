@@ -2,25 +2,93 @@ const config = require('../config');
 const { ejecutar, sql } = require('./db');
 const portalAviso = require('./portalAvisoService');
 
-// Historial para Claude: los últimos MAX_HISTORY mensajes de ese número.
-// - Se excluyen los mensajes de error (esError = 1): son avisos genéricos que no
-//   aportan contexto y antes eran la razón por la que se borraba el historial.
-// - Los mensajes que mandó una persona desde el Portal (enviadoPor) se guardan como
-//   role 'assistant', así Claude los toma como dichos por el negocio y tiene el
-//   contexto completo cuando se reactiva el bot en ese chat.
-// - Con el bot pausado entran varios mensajes seguidos del cliente sin respuesta:
-//   se unen los consecutivos del mismo role y se descarta lo que quede antes del
-//   primer mensaje del cliente, para que la API siempre reciba user/assistant
-//   alternados y empezando por user.
-// pendientes: textos de los mensajes del cliente que esta respuesta tiene que contestar.
+// Historial para Claude: los últimos MAX_HISTORY mensajes de ese número, con la fecha y hora de cada mensaje del cliente.
+// - Claude ve TODO como contexto (también lo de antes de que reactivaran el bot en el chat, como en el Portal), pero solo
+//   responde los mensajes NUEVOS: los que trae esta respuesta (pendientes, por id). Los mensajes viejos del cliente que
+//   quedaron sin respuesta (bot apagado o pausado) van en el último turno marcados como contexto, separados del nuevo.
+// - Se excluyen los mensajes de error (esError = 1): son avisos genéricos que no aportan contexto.
+// - Los mensajes que mandó una persona desde el Portal / el ERP / el celular (enviadoPor) se guardan como role
+//   'assistant', así Claude los toma como dichos por el negocio.
+// - La API necesita user/assistant alternados y empezando por user: se unen los consecutivos del mismo role y se
+//   descarta lo que quede antes del primer mensaje del cliente.
+// pendientes: [{ id, texto }] de los mensajes del cliente que esta respuesta tiene que contestar.
+const ENCABEZADO_SIN_RESPUESTA = '(Mensajes anteriores del cliente que quedaron sin respuesta. Son SOLO contexto: no los contestes uno por uno; pueden estar viejos o ya resueltos)';
+const ENCABEZADO_NUEVO = '(Mensaje nuevo del cliente: respondé esto)';
+const DIAS = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
+
+// "[vie 28/11 14:32] " en hora de Argentina (Mensajes.createdAt es UTC)
+function marca(fecha) {
+  const t = fecha instanceof Date ? fecha.getTime() : Date.parse(fecha);
+  if (!Number.isFinite(t)) return '';
+  const a = new Date(t - 3 * 60 * 60 * 1000);
+  const dos = n => String(n).padStart(2, '0');
+  return `[${DIAS[a.getUTCDay()]} ${a.getUTCDate()}/${a.getUTCMonth() + 1} ${dos(a.getUTCHours())}:${dos(a.getUTCMinutes())}] `;
+}
+
+let sinProcedureContexto = false;
+
 async function getHistory(clienteId, userId, { pendientes = [] } = {}) {
+  if (sinProcedureContexto) return getHistoryAnterior(clienteId, userId, pendientes);
+  let result;
+  try {
+    result = await ejecutar('dbo.usp_Bot_MensajesHistorialContexto', {
+      clienteId: [sql.Int, clienteId],
+      userId: [sql.NVarChar(100), userId],
+      max: [sql.Int, config.conversation.maxHistory],
+    });
+  } catch (err) {
+    // Todavía no se corrió el SQL: historial como antes (sin fechas y cortado en la última reactivación).
+    if (!/Could not find stored procedure/i.test(err.message)) throw err;
+    sinProcedureContexto = true;
+    console.warn('[historial] Falta dbo.usp_Bot_MensajesHistorialContexto: se usa el historial anterior.');
+    return getHistoryAnterior(clienteId, userId, pendientes);
+  }
+
+  const filas = result.recordset.filter(f => f.content);
+  const ids = new Set(pendientes.map(p => Number(p.id)).filter(Boolean));
+  const maxId = ids.size ? Math.max(...ids) : 0;
+  // Nuevos = los de esta respuesta y los que llegaron mientras tanto (id mayor): también quedan respondidos (marcarLeido).
+  const esNuevo = f => f.role === 'user' && (ids.has(Number(f.id)) || (maxId > 0 && Number(f.id) > maxId));
+  let nuevos = filas.filter(esNuevo);
+  let contexto = filas.filter(f => !esNuevo(f));
+  if (!nuevos.length) {
+    // Sin ids (no debería pasar): los del cliente que quedaron al final, o los textos que llegaron.
+    let corte = contexto.length;
+    while (corte > 0 && contexto[corte - 1].role === 'user') corte--;
+    if (corte < contexto.length) {
+      nuevos = contexto.slice(corte);
+      contexto = contexto.slice(0, corte);
+    } else {
+      nuevos = pendientes.filter(p => p.texto).map(p => ({ role: 'user', content: p.texto, createdAt: null }));
+    }
+  }
+
+  const turnos = [];
+  for (const f of contexto) {
+    const texto = f.role === 'user' ? `${marca(f.createdAt)}${f.content}` : f.content;
+    const ultimo = turnos[turnos.length - 1];
+    if (ultimo && ultimo.role === f.role) ultimo.content += `\n${texto}`;
+    else if (turnos.length || f.role === 'user') turnos.push({ role: f.role, content: texto });
+  }
+
+  const textoNuevos = nuevos.map(f => `${marca(f.createdAt)}${f.content}`).join('\n');
+  const sinRespuesta = turnos.length && turnos[turnos.length - 1].role === 'user' ? turnos.pop().content : '';
+  turnos.push({
+    role: 'user',
+    content: sinRespuesta ? `${ENCABEZADO_SIN_RESPUESTA}\n${sinRespuesta}\n\n${ENCABEZADO_NUEVO}\n${textoNuevos}` : textoNuevos,
+  });
+  return turnos;
+}
+
+// Historial anterior (usp_Bot_MensajesHistorial, sin fechas, cortado en historialDesdeId): solo mientras falte el SQL nuevo.
+async function getHistoryAnterior(clienteId, userId, pendientes) {
   const result = await ejecutar('dbo.usp_Bot_MensajesHistorial', {
     clienteId: [sql.Int, clienteId],
     userId: [sql.NVarChar(100), userId],
     max: [sql.Int, config.conversation.maxHistory],
   });
 
-  const filas = ponerPendientesAlFinal(result.recordset.filter(f => f.content), pendientes);
+  const filas = ponerPendientesAlFinal(result.recordset.filter(f => f.content), pendientes.map(p => p.texto));
   const historial = [];
   for (const { role, content } of filas) {
     if (!content) continue;
