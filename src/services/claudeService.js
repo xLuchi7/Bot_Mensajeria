@@ -193,13 +193,29 @@ Cómo leer la conversación:
 - Los mensajes del cliente traen al principio la fecha y hora en que llegaron, así: [vie 28/11 14:32]. Esas marcas las pone el sistema: nunca las escribas vos en tus respuestas.
 - Todo el historial es contexto: usalo para entender quién es, qué pidió antes y qué se le contestó (también lo que le respondió una persona del equipo). Pero respondé SOLO el último mensaje del cliente (o los últimos que mandó seguidos).
 - Si aparece "(Mensajes anteriores del cliente que quedaron sin respuesta...)", esos son solo contexto: no los contestes uno por uno ni retomes preguntas viejas; respondé lo que dice el mensaje nuevo, y usá lo anterior solo si el nuevo se refiere a eso.
-- Mirá las fechas: si pasaron horas o días desde lo último que se habló, es una conversación nueva. No retomes una venta, una pregunta o un tema viejo salvo que el cliente lo nombre de nuevo.`;
+- Mirá las fechas: si pasaron horas o días desde lo último que se habló, es una conversación nueva. No retomes una venta, una pregunta o un tema viejo salvo que el cliente lo nombre de nuevo.
+- "Momento actual" (al final de estas instrucciones) dice si es una conversación nueva o en curso: eso ya está calculado por el sistema, hacele caso.`;
 
 // Día, hora y saludo en hora de Argentina (UTC-3 fijo, sin horario de verano). Va en un
 // bloque aparte del system prompt, después del punto de caché: el prompt fijo (y las tools)
 // se siguen leyendo de caché aunque cambie la hora. Solo la hora (no los minutos): dentro
 // de la misma hora el bloque es igual y también se reusa la caché de la conversación.
-function momentoActual({ fueraDeHorario = false, reactivado = false } = {}) {
+// horasDesdeAnterior (conversationService.getHistory): null = primer mensaje del chat, undefined = no se sabe (no dice nada).
+// "En curso" es el mismo texto en todos los mensajes de la charla, así no rompe la caché de la conversación.
+function textoConversacion(horasDesdeAnterior) {
+  const limite = config.conversation.horasConversacionNueva;
+  if (horasDesdeAnterior === undefined) return '';
+  if (horasDesdeAnterior === null) {
+    return ' Conversación nueva: es el primer mensaje de este chat. Si las instrucciones del negocio dicen cómo presentarte, presentate ahora.';
+  }
+  if (horasDesdeAnterior >= limite) {
+    const hace = horasDesdeAnterior >= 48 ? `${Math.floor(horasDesdeAnterior / 24)} días` : `${Math.floor(horasDesdeAnterior)} horas`;
+    return ` Conversación nueva: lo último que se habló en este chat fue hace ${hace}. Si las instrucciones del negocio dicen cómo presentarte, presentate ahora.`;
+  }
+  return ` Conversación en curso (lo último que se habló fue hace menos de ${limite} horas): no te vuelvas a presentar, seguí la charla normalmente.`;
+}
+
+function momentoActual({ fueraDeHorario = false, reactivado = false, horasDesdeAnterior } = {}) {
   const ahora = new Date(Date.now() - 3 * 60 * 60 * 1000);
   const dia = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'][ahora.getUTCDay()];
   const dos = n => String(n).padStart(2, '0');
@@ -212,7 +228,7 @@ function momentoActual({ fueraDeHorario = false, reactivado = false } = {}) {
   else if (reactivado) {
     texto += ' El bot estuvo apagado y recién ahora se le responde al cliente: leé la conversación y contestá solo su último mensaje (si pasó un rato, podés disculparte en pocas palabras por la demora). Si ese mensaje solo cierra la charla (gracias, ok, listo), respondé corto y cordial.';
   }
-  return texto;
+  return texto + textoConversacion(horasDesdeAnterior);
 }
 
 async function buildSystemPrompt(clienteId, negocio, checkout) {
@@ -230,7 +246,7 @@ async function buildSystemPrompt(clienteId, negocio, checkout) {
   if (contexto) {
     prompt += `
 
-Información y preferencias de este negocio en particular. Si acá piden algo distinto a la sección "Estilo" de arriba (por ejemplo, usar emojis, un tono distinto, o terminar los mensajes de alguna forma en particular), priorizá lo que pidan acá por sobre esa sección. El resto de las instrucciones (${esPasajes ? 'viajes, reservas' : 'leer la conversación, catálogo, pedidos'}, escalamientos, etc.) siempre se respeta igual, esto no las cambia: por ejemplo, si acá dice cómo presentarte o qué preguntar al empezar, eso aplica solo cuando la conversación recién empieza y el cliente todavía no dijo qué busca:
+Información y preferencias de este negocio en particular. Si acá piden algo distinto a la sección "Estilo" de arriba (por ejemplo, usar emojis, un tono distinto, o terminar los mensajes de alguna forma en particular), priorizá lo que pidan acá por sobre esa sección. El resto de las instrucciones (${esPasajes ? 'viajes, reservas' : 'leer la conversación, catálogo, pedidos'}, escalamientos, etc.) siempre se respeta igual, esto no las cambia: por ejemplo, si acá dice cómo presentarte, eso aplica solo cuando "Momento actual" dice que es una conversación nueva (aunque el cliente ya haya dicho qué busca: te presentás en una línea y respondés lo que pidió); si dice qué preguntar al empezar, solo cuando la conversación recién empieza y el cliente todavía no dijo qué busca:
 ${contexto}`;
   }
   // Van al final y en orden fijo: el system prompt queda igual entre mensajes y se lee de caché.
@@ -447,7 +463,7 @@ async function correrTool(clienteId, userId, block, fotos, turno) {
  * @param {Array<{role: string, content: string}>} messages
  * @returns {Promise<{text: string, fotos: Array<{nombre: string, urls: string[]}>, inputTokens: number, outputTokens: number, costoUsd: number|null, escalado: boolean, pedidoCreado: boolean, consultoPedidos: boolean, revisionHumana: {tipo: string, motivo: string} | null}>}
  */
-async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false, reactivado = false } = {}) {
+async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false, reactivado = false, horasDesdeAnterior } = {}) {
   const conversationMessages = [...messages];
   const fotos = [];
   const negocio = await cliente.getNegocio(clienteId);
@@ -457,7 +473,7 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
   // [prompt fijo con punto de caché, momento actual]: ver momentoActual().
   const systemPrompt = [
     { type: 'text', text: await buildSystemPrompt(clienteId, negocio, checkout), cache_control: { type: 'ephemeral' } },
-    { type: 'text', text: momentoActual({ fueraDeHorario, reactivado }) },
+    { type: 'text', text: momentoActual({ fueraDeHorario, reactivado, horasDesdeAnterior }) },
   ];
   // Markdown de Claude → formato de WhatsApp (formatoWhatsApp). Si se generó un link de
   // compra, va pegado al final del mensaje que se manda.

@@ -27,6 +27,8 @@ module.exports = {
   conversation: {
     // Si MAX_HISTORY viene mal escrito, 20 (antes quedaba NaN y el historial salía vacío).
     maxHistory: parseInt(process.env.MAX_HISTORY, 10) > 0 ? parseInt(process.env.MAX_HISTORY, 10) : 20,
+    // Horas sin mensajes en el chat a partir de las cuales lo que llega abre una conversación nueva (claudeService.momentoActual).
+    horasConversacionNueva: parseFloat(process.env.CONVERSACION_NUEVA_HORAS) > 0 ? parseFloat(process.env.CONVERSACION_NUEVA_HORAS) : 4,
   },
   db: {
     server: process.env.DB_SERVER,

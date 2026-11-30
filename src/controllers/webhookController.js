@@ -387,10 +387,11 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
   }
 
   try {
-    const history = recortarHistorial(await conversation.getHistory(clienteId, userId, { pendientes }));
+    const historial = await conversation.getHistory(clienteId, userId, { pendientes });
+    const history = recortarHistorial(historial);
     marcarLeido?.();
     console.log(`[claude] Calling API for ${platform} user ${userId} (history: ${history.length} msgs)`);
-    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado });
+    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, horasDesdeAnterior: historial.horasDesdeAnterior });
     // La reserva ya está hecha en el sistema externo: aunque hayan apagado el bot mientras tanto,
     // el cliente tiene que enterarse de que tiene el lugar guardado.
     if (!derivacion && await seApagoMientrasTanto(clienteId, userId)) return null;

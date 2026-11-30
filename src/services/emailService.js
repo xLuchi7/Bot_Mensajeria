@@ -161,8 +161,21 @@ function cuentaDe(clienteId) {
 // Shopify), a nombre del negocio: sale de la cuenta de Gmail del Cliente si tiene
 // una en GMAIL_CUENTAS_CLIENTES, si no de la del bot, con el nombre de la tienda
 // como remitente, y las respuestas van al email del negocio.
+// imagenes: [{ cid, url }] que el HTML usa como <img src="cid:...">: van adjuntas
+// inline (Gmail oculta las imágenes externas de remitentes nuevos). Solo del CDN
+// de Shopify, para no bajar cualquier URL que llegue.
 // Devuelve { ok } o { ok: false, error, detalle }.
-async function enviarEmail({ clienteId, para, asunto, html, texto, remitente, responderA }) {
+const IMAGEN_PERMITIDA = /^https:\/\/cdn\.shopify\.com\//i;
+function adjuntosInline(imagenes) {
+  if (!Array.isArray(imagenes)) return undefined;
+  const lista = imagenes
+    .filter(i => i && typeof i.cid === 'string' && /^[\w.-]{1,60}$/.test(i.cid) && typeof i.url === 'string' && IMAGEN_PERMITIDA.test(i.url))
+    .slice(0, 10)
+    .map((i, n) => ({ filename: `producto-${n + 1}.jpg`, path: i.url, cid: i.cid, contentDisposition: 'inline' }));
+  return lista.length ? lista : undefined;
+}
+
+async function enviarEmail({ clienteId, para, asunto, html, texto, remitente, responderA, imagenes }) {
   const { transporter, user } = cuentaDe(clienteId);
   if (!transporter) return { ok: false, error: 'email_sin_configurar' };
   if (!ES_UN_EMAIL.test(String(para || '').trim())) return { ok: false, error: 'email_invalido' };
@@ -176,6 +189,7 @@ async function enviarEmail({ clienteId, para, asunto, html, texto, remitente, re
       subject: String(asunto || '').replace(/[\r\n]/g, ' ').slice(0, 200),
       html,
       text: texto || undefined,
+      attachments: adjuntosInline(imagenes),
     });
     return { ok: true, messageId: info.messageId };
   } catch (err) {

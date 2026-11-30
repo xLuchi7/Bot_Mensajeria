@@ -38,6 +38,7 @@ Copy `.env.example` to `.env` and fill in all values before running. Key variabl
 | `CLAUDE_EFFORT` | `low` (default) / `medium` / `high` — Haiku 5.5 thinks by default; thinking counts against `MAX_TOKENS` (default 2048) |
 | `ALERTA_PLANTILLA` / `ALERTA_PLANTILLA_IDIOMA` | Optional Meta-approved template for the human-review alert when the alert number is outside the 24 h window (`{{1}}` customer number, `{{2}}` reason) |
 | `MAX_HISTORY` | Messages kept per user session (default: 20) |
+| `CONVERSACION_NUEVA_HORAS` | Hours without messages in a chat after which the next one opens a new conversation (default: 4; see momentoActual) |
 | `DB_SERVER` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` / `DB_PORT` | Azure SQL connection for conversation history |
 | `GMAIL_USER` / `GMAIL_APP_PASSWORD` | Gmail account + App Password used to email a Cliente when a Pedido is created |
 | `GMAIL_CUENTAS_CLIENTES` | Optional JSON `{"<clienteId>": {"user", "pass"}}`: per-Cliente Gmail (App Password) for Portal mails (`/portal/email`, abandoned carts) instead of `GMAIL_USER` |
@@ -142,7 +143,7 @@ Neither `escalar_a_humano` nor `crear_pedido` are reliably called by the model j
 
 ### System prompt (base + per-Cliente context)
 
-`system` is two blocks: the fixed prompt (explicit cache breakpoint) and `momentoActual()` (day, hour range and the greeting to use — buen día 5–12, buenas tardes 12–20, buenas noches 20–5 — plus a note when answering off-hours messages). Hour-level granularity keeps the conversation cache valid within the hour; never put the time inside the fixed prompt.
+`system` is two blocks: the fixed prompt (explicit cache breakpoint) and `momentoActual()` (day, hour range and the greeting to use — buen día 5–12, buenas tardes 12–20, buenas noches 20–5 — plus a note when answering off-hours messages, plus "conversacion nueva" (first message, or `CONVERSACION_NUEVA_HORAS`+ since the last message of anyone, computed in `getHistory` as `horasDesdeAnterior`) or "en curso" (same text for the whole chat, so the cache holds). A Cliente presentation ("soy X") in `contextoNegocio` only applies on "nueva": never ask Claude to compute the gap from the marks). Hour-level granularity keeps the conversation cache valid within the hour; never put the time inside the fixed prompt.
 
 The prompt is no longer a single env var. `prompts/base.txt` holds the general, versioned behavior (tone, WhatsApp formatting, how to interpret `buscar_articulos` results) and is shared by every Cliente. `claudeService.buildSystemPrompt()` appends `Clientes.contextoNegocio` (business name, hours, policies, etc.) to that base before each call — so a client's personality is a DB update, not a redeploy. `Portal_Mensajeria` exposes this as a "Mi Negocio" page (free-text `<textarea>`) so each Cliente edits their own context directly instead of needing someone to run SQL.
 

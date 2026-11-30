@@ -71,12 +71,19 @@ async function getHistory(clienteId, userId, { pendientes = [] } = {}) {
     else if (turnos.length || f.role === 'user') turnos.push({ role: f.role, content: texto });
   }
 
+  // Horas entre lo último que se habló (cliente, bot o una persona) y el primer mensaje nuevo; null = primer mensaje del
+  // chat. momentoActual() lo convierte en "conversación nueva / en curso": Claude no tiene que calcularlo con las marcas.
+  const anterior = contexto.length ? Date.parse(contexto[contexto.length - 1].createdAt) : NaN;
+  const primerNuevo = nuevos.map(f => Date.parse(f.createdAt)).find(Number.isFinite) ?? Date.now();
+  const horasDesdeAnterior = !contexto.length ? null : Number.isFinite(anterior) ? Math.max(0, (primerNuevo - anterior) / 3600000) : undefined;
+
   const textoNuevos = nuevos.map(f => `${marca(f.createdAt)}${f.content}`).join('\n');
   const sinRespuesta = turnos.length && turnos[turnos.length - 1].role === 'user' ? turnos.pop().content : '';
   turnos.push({
     role: 'user',
     content: sinRespuesta ? `${ENCABEZADO_SIN_RESPUESTA}\n${sinRespuesta}\n\n${ENCABEZADO_NUEVO}\n${textoNuevos}` : textoNuevos,
   });
+  turnos.horasDesdeAnterior = horasDesdeAnterior;
   return turnos;
 }
 

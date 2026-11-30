@@ -147,11 +147,11 @@ router.post('/plantilla', async (req, res) => {
 router.post('/email', async (req, res) => {
   if (req.llave !== 'portal') return res.status(403).json({ ok: false, error: 'no_autorizado' });
   const clienteId = parseInt(req.body?.clienteId, 10);
-  const { para, asunto, html, texto, remitente, responderA } = req.body || {};
+  const { para, asunto, html, texto, remitente, responderA, imagenes } = req.body || {};
   if (!clienteId || typeof para !== 'string' || typeof asunto !== 'string' || typeof html !== 'string' || html.length > 500000) {
     return res.status(400).json({ ok: false, error: 'datos_invalidos' });
   }
-  const r = await email.enviarEmail({ clienteId, para, asunto, html, texto: typeof texto === 'string' ? texto : '', remitente, responderA });
+  const r = await email.enviarEmail({ clienteId, para, asunto, html, texto: typeof texto === 'string' ? texto : '', remitente, responderA, imagenes });
   if (!r.ok) {
     logs.warn('email_portal_error', { clienteId, detalle: { para, asunto, error: r.error, mensaje: r.detalle } });
     return res.status(r.error === 'email_sin_configurar' ? 503 : r.error === 'email_invalido' ? 400 : 502).json({ ok: false, error: r.error, detalle: r.detalle });
