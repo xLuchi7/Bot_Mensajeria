@@ -50,8 +50,15 @@ module.exports = {
     // los mails que arma el Portal (carritos abandonados), en vez de GMAIL_USER.
     // JSON: {"<clienteId>": {"user": "x@gmail.com", "pass": "<app password>"}}
     cuentasClientes: (() => {
-      try { return JSON.parse(process.env.GMAIL_CUENTAS_CLIENTES || '{}'); }
+      let cuentas;
+      try { cuentas = JSON.parse(process.env.GMAIL_CUENTAS_CLIENTES || '{}'); }
       catch { console.error('[config] GMAIL_CUENTAS_CLIENTES no es un JSON válido, se ignora.'); return {}; }
+      for (const [id, c] of Object.entries(cuentas || {})) {
+        if (!c?.user || !c?.pass) {
+          console.error(`[config] GMAIL_CUENTAS_CLIENTES: la cuenta del Cliente ${id} necesita "user" y "pass" (tiene: ${Object.keys(c || {}).join(', ') || 'nada'}); se usa GMAIL_USER.`);
+        }
+      }
+      return cuentas || {};
     })(),
   },
 };
