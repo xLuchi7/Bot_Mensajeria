@@ -12,6 +12,7 @@ const { ejecutar: ejecutarSql, sql } = require('./db');
 //   /reservar { telefonoWhatsApp, userIdChat, nombreContacto, dniContacto, observaciones, promoEfectivo, asientos: [...] }
 //   /linkCompra { userIdChat }                     link de compra online (url + textos); ok false = seguir por chat
 //   /linkMiPasaje { userIdChat, numeroPasaje }     link de "Mi pasaje" (la página pide el DNI; nunca trae datos del pasaje)
+//   /paradas {}                                   recorrido y paradas de cada servicio (va siempre en el system prompt)
 // Los dos links salen como un botón de WhatsApp (interactive cta_url) con los textos que arma el sistema: con el link de
 // compra el cliente arma su pasaje y lo paga solo con Mercado Pago; el sistema le avisa por este chat cuando queda pago.
 // Después de reservar, el código (no Claude) manda MENSAJE_DERIVACION y pausa el
@@ -33,7 +34,7 @@ const tools = [
   },
   {
     name: 'enviar_link_mi_pasaje',
-    description: 'Le manda al cliente el botón para VER un pasaje que ya compró (viaje, horario, asiento, paradas, PDF del pasaje y factura). La página le pide su DNI. Usala cuando pregunta por su pasaje, su horario, su asiento, el PDF o la factura de un pasaje comprado. Necesita el número de pasaje: si no lo dio, pedíselo antes (está en el ticket o en el mensaje de la compra) y no la llames sin él. Después de llamarla no escribas nada.',
+    description: 'Le manda al cliente el botón para VER un pasaje que ya compró (viaje, horario, asiento, paradas, PDF del pasaje y factura). La página le pide su DNI. Usala cuando pregunta por su asiento, el PDF o la factura de un pasaje comprado (las paradas y terminales contestalas con "Recorridos y paradas", sin esta tool). Necesita el número de pasaje: si no lo dio, pedíselo antes (está en el ticket o en el mensaje de la compra) y no la llames sin él. Después de llamarla no escribas nada.',
     input_schema: {
       type: 'object',
       properties: { numeroPasaje: { type: 'string', description: 'Número de pasaje tal como lo dio el cliente (solo dígitos)' } },
@@ -264,6 +265,52 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
   return `Tool desconocida: ${block.name}`;
 }
 
+// Recorrido y paradas de cada servicio (/paradas del sistema del Cliente). Van SIEMPRE en el system prompt (claudeService),
+// no en una tool: así Claude nunca contesta paradas o terminales de memoria. Caché en memoria por Cliente (10 min) para no
+// pedirlo en cada mensaje y para que el texto no cambie entre mensajes (el prompt se lee de caché). Si la API falla se usa
+// la última copia buena; sin ninguna, el prompt lo dice y Claude no inventa.
+const PARADAS_CACHE_MS = 10 * 60 * 1000;
+const paradasCache = new Map();
+
+const DIAS_PARADA = ['día de salida', 'día siguiente'];
+const diaParada = dia => DIAS_PARADA[dia] || `${dia} días después de la salida`;
+// "INGRESO A TERMINAL" -> "ingreso a terminal" (el sistema los guarda en mayúsculas o como vengan)
+const detalleParada = d => {
+  const limpio = String(d || '').trim();
+  return limpio && limpio === limpio.toUpperCase() ? limpio.toLowerCase() : limpio;
+};
+
+function textoParadas(servicios) {
+  return servicios.map(s => {
+    const titulo = `${s.servicio} (${s.sentido}): de ${s.origen} a ${s.destino}`;
+    if (!s.paradas?.length) return `${titulo}\n- Sin paradas cargadas en el sistema.`;
+    const lineas = s.paradas.map((p, i) => {
+      const cuando = p.horario ? `${p.horario} hs (${diaParada(p.dia)})` : `sin horario (${diaParada(p.dia)})`;
+      const detalle = detalleParada(p.detalle);
+      return `${i + 1}. ${p.nombre} - ${cuando}${detalle ? ` - ${detalle}` : ''}`;
+    });
+    return `${titulo}\n${lineas.join('\n')}`;
+  }).join('\n\n');
+}
+
+// Texto listo para el prompt, o '' si nunca se pudo leer.
+async function paradasParaPrompt(negocio, clienteId) {
+  const guardado = paradasCache.get(clienteId);
+  if (guardado && Date.now() - guardado.momento < PARADAS_CACHE_MS) return guardado.texto;
+  try {
+    const r = await llamarApi(negocio, '/paradas', {});
+    if (!r.ok || !Array.isArray(r.servicios)) throw new Error(`respuesta sin servicios: ${JSON.stringify(r).slice(0, 200)}`);
+    const nuevo = textoParadas(r.servicios);
+    paradasCache.set(clienteId, { texto: nuevo, momento: Date.now() });
+    return nuevo;
+  } catch (err) {
+    console.error('[pasajes] Error al leer las paradas:', err.message);
+    // Se reintenta en 1 minuto, no en cada mensaje
+    if (guardado) paradasCache.set(clienteId, { texto: guardado.texto, momento: Date.now() - PARADAS_CACHE_MS + 60 * 1000 });
+    return guardado?.texto || '';
+  }
+}
+
 // "5/12/2026" -> "viernes 5/12"
 function fechaLinda(ddmmaaaa) {
   const [d, m, a] = String(ddmmaaaa || '').split('/').map(Number);
@@ -308,4 +355,4 @@ function mensajeDerivacion(negocio, derivacion) {
   return mensaje.replace(/,\s*!/g, '!').replace(/\s{2,}/g, ' ').trim();
 }
 
-module.exports = { tools, NOMBRES, ejecutar, mensajeDerivacion, llamarApi, MENSAJE_DERIVACION };
+module.exports = { tools, NOMBRES, ejecutar, mensajeDerivacion, llamarApi, paradasParaPrompt, MENSAJE_DERIVACION };

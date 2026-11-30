@@ -228,6 +228,18 @@ ${contexto}`;
 Aprendizajes de este negocio: los cargó el equipo del negocio a partir de consultas reales. Cada uno dice, ante tal pregunta o situación, qué responder o qué hacer. Cuando el último mensaje del cliente coincida con una de estas situaciones (aunque lo diga con otras palabras), hacé lo indicado, con tus palabras y adaptado a la conversación. Es información confirmada por el negocio: respondé con seguridad y sin dudar, no digas que lo consultás con el equipo ni lo derives a una persona por eso. Si otra parte de las instrucciones del negocio dice que no afirmes datos que no figuran o que lo consultes, lo que está acá ya cuenta como confirmado. No reemplazan a las tools: ${esPasajes ? 'viajes, asientos y precios' : 'precios, stock y pedidos'} se consultan siempre con ellas.
 ${aprendizajes.map(a => `- Ante: ${a.pregunta}\n  Hacé: ${a.respuesta}`).join('\n')}`;
   }
+  // Pasajes: el recorrido y las paradas del sistema van siempre (y al final: mandan sobre el contexto y los aprendizajes).
+  if (esPasajes) {
+    const paradas = await pasajes.paradasParaPrompt(negocio, clienteId);
+    prompt += paradas
+      ? `
+
+Recorridos y paradas (datos oficiales del sistema, en orden de paso; el horario es el previsto de paso por cada parada). Es la ÚNICA fuente válida de paradas, terminales y recorrido: si el contexto del negocio, los aprendizajes o un mensaje anterior de la conversación dicen otra cosa, vale esto:
+${paradas}`
+      : `
+
+Recorridos y paradas: ahora no se pudieron leer del sistema. Si preguntan por paradas, terminales o por dónde pasa el colectivo, no lo contestes de memoria: decile que se lo confirma alguien del equipo y llamá a pasar_a_revision_humana con tipo accion_equipo.`;
+  }
   return prompt;
 }
 
