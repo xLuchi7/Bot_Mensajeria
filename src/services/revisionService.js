@@ -148,7 +148,8 @@ async function datosAlerta(clienteId, userId) {
 
 // Aviso por WhatsApp al número de alertas. Primero texto libre (anda si ese número
 // le escribió al bot en las últimas 24 hs); si WhatsApp lo rechaza y hay una
-// plantilla configurada (ALERTA_PLANTILLA), se manda la plantilla.
+// plantilla, se manda la plantilla: la del número del Cliente (la crea el Portal al
+// conectar WhatsApp, WhatsAppConexiones.plantillaAlerta) o la global ALERTA_PLANTILLA.
 async function alertar(phoneNumberId, clienteId, userId, { tipo, motivo }, textoCliente) {
   try {
     const datos = await datosAlerta(clienteId, userId);
@@ -168,20 +169,24 @@ async function alertar(phoneNumberId, clienteId, userId, { tipo, motivo }, texto
       'El bot quedó pausado en ese chat. Respondele desde el portal y reactivalo cuando termines.',
     ].join('\n');
 
+    const conexion = await meta.conexionDe(phoneNumberId);
+    const plantilla = conexion?.plantillaAlerta || config.alertas.plantilla;
+    const idioma = (conexion?.plantillaAlerta && conexion.idiomaAlerta) || config.alertas.idioma;
+
     try {
       await meta.sendWhatsAppMessage(phoneNumberId, destino, texto);
       logs.info('alerta_enviada', { clienteId, userId, detalle: { destino, via: 'texto' } });
       return;
     } catch (err) {
       const detalle = err.response?.data?.error?.message || err.message;
-      if (!config.alertas.plantilla) {
-        logs.error('alerta_fallida', { clienteId, userId, detalle: { destino, error: detalle, ayuda: 'Si pasaron más de 24 hs desde que ese número le escribió al bot, configurá ALERTA_PLANTILLA' } });
+      if (!plantilla) {
+        logs.error('alerta_fallida', { clienteId, userId, detalle: { destino, error: detalle, ayuda: 'Si pasaron más de 24 hs desde que ese número le escribió al bot, creá la plantilla desde Plantillas en el Portal (o configurá ALERTA_PLANTILLA)' } });
         return;
       }
     }
 
-    await meta.sendWhatsAppTemplate(phoneNumberId, destino, config.alertas.plantilla, config.alertas.idioma, [`+${userId}`, (TIPOS[tipo] || motivo).slice(0, 200)]);
-    logs.info('alerta_enviada', { clienteId, userId, detalle: { destino, via: 'plantilla', plantilla: config.alertas.plantilla } });
+    await meta.sendWhatsAppTemplate(phoneNumberId, destino, plantilla, idioma, [`+${userId}`, (TIPOS[tipo] || motivo).slice(0, 200)]);
+    logs.info('alerta_enviada', { clienteId, userId, detalle: { destino, via: 'plantilla', plantilla } });
   } catch (err) {
     logs.error('alerta_fallida', { clienteId, userId, detalle: err.response?.data?.error?.message || err.message });
   }

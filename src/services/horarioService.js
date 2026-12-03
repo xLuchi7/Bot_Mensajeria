@@ -158,6 +158,13 @@ async function barrerReactivaciones(responder) {
     if (h && !estado(h).abierto) continue;
 
     const todos = encendidoPendiente.has(clienteId);
+    // usp_Bot_ClientesEstadoBot trae cuándo se reactivó el último chat del Cliente
+    // (fase 4): si nada cambió desde la vuelta anterior no se consulta nada más
+    // (antes era una consulta por Cliente cada 30 s). Sin esa columna, como antes.
+    if (!todos && 'ultimoChatActivado' in f && (!f.ultimoChatActivado || new Date(f.ultimoChatActivado) < desdeChats.get(clienteId))) {
+      desdeChats.set(clienteId, ahora);
+      continue;
+    }
     try {
       const r = await ejecutar('dbo.usp_Bot_PendientesReactivados', {
         clienteId: [sql.Int, clienteId],
@@ -193,7 +200,42 @@ function ultimaRafaga(mensajes) {
   return mensajes.slice(Math.max(0, inicio));
 }
 
+// Al arrancar (deploy o reinicio): lo que llegó y quedó sin responder porque la cola
+// vive en memoria. Solo mensajes de los últimos RETOMAR_MINUTOS, con el bot activo
+// (Cliente y chat), sin revisión humana y dentro del horario. Se espera un rato al
+// arrancar y se dejan afuera los de los últimos segundos: los está respondiendo la
+// cola nueva (y el proceso viejo ya terminó).
+const RETOMAR_MINUTOS = 15;
+const RETOMAR_ESPERA_MS = 45 * 1000;
+const RETOMAR_MARGEN_MS = 30 * 1000;
+async function retomarAlArrancar(responder) {
+  let filas;
+  try {
+    filas = (await ejecutar('dbo.usp_Bot_PendientesAlArrancar', { minutos: [sql.Int, RETOMAR_MINUTOS] })).recordset;
+  } catch (err) {
+    if (!/Could not find stored procedure/i.test(err.message)) console.error('[horario] No se pudieron retomar los mensajes pendientes al arrancar:', err.message);
+    return;
+  }
+  const limite = Date.now() - RETOMAR_MARGEN_MS;
+  const porChat = new Map(); // `${clienteId}:${userId}` -> { clienteId, userId, phoneNumberId, mensajes }
+  for (const f of filas) {
+    const clave = `${f.clienteId}:${f.userId}`;
+    if (!porChat.has(clave)) porChat.set(clave, { clienteId: f.clienteId, userId: f.userId, phoneNumberId: f.whatsappPhoneNumberId, mensajes: [] });
+    porChat.get(clave).mensajes.push(f);
+  }
+  let retomados = 0;
+  for (const c of porChat.values()) {
+    // El último mensaje del chat es muy reciente: lo maneja la cola de este proceso.
+    if (new Date(c.mensajes.at(-1).createdAt).getTime() > limite) continue;
+    if (!(await estaAbierto(c.clienteId))) continue;
+    responder(c.clienteId, c.phoneNumberId, c.userId, c.mensajes.map(m => ({ id: m.id, texto: m.content, waMessageId: null })));
+    retomados++;
+  }
+  if (retomados) console.log(`[horario] Al arrancar: respondiendo ${retomados} chat(s) que quedaron sin respuesta`);
+}
+
 function iniciar(responder) {
+  setTimeout(() => retomarAlArrancar(responder).catch(err => console.error('[horario] Error retomando pendientes:', err.message)), RETOMAR_ESPERA_MS).unref();
   const vuelta = () => revisar(responder)
     .catch(err => console.error('[horario] Error revisando horarios:', err.message))
     .then(() => revisarReactivaciones(responder))

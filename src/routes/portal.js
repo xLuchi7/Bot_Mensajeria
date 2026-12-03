@@ -93,6 +93,49 @@ router.post('/enviar', async (req, res) => {
   }
 });
 
+// POST /portal/formulario { clienteId, userId, flowId, nombre, mensaje, boton, enviadoPor }
+// Formulario de WhatsApp (Flow publicado del Cliente) con un botón que lo abre.
+// Como un mensaje escrito a mano: solo a chats que existen y dentro de las 24 h.
+// Queda en el chat una nota, así el bot sabe que se lo mandaron.
+router.post('/formulario', async (req, res) => {
+  const clienteId = parseInt(req.body?.clienteId, 10);
+  const userId = typeof req.body?.userId === 'string' ? req.body.userId : '';
+  const flowId = String(req.body?.flowId || '');
+  const nombre = typeof req.body?.nombre === 'string' ? req.body.nombre.trim().slice(0, 200) : '';
+  const mensaje = typeof req.body?.mensaje === 'string' ? req.body.mensaje.trim() : '';
+  const boton = typeof req.body?.boton === 'string' ? req.body.boton.trim().slice(0, 20) : '';
+  const enviadoPor = typeof req.body?.enviadoPor === 'string' ? req.body.enviadoPor.slice(0, 255) : null;
+
+  if (!clienteId || !userId || !/^\d{5,30}$/.test(flowId) || !mensaje || mensaje.length > 1024) {
+    return res.status(400).json({ ok: false, error: 'datos_invalidos' });
+  }
+
+  try {
+    const datos = await cliente.getDatosEnvio(clienteId);
+    if (!datos || !datos.activo) return res.status(404).json({ ok: false, error: 'cliente_inexistente' });
+    if (!datos.whatsappPhoneNumberId) return res.status(409).json({ ok: false, error: 'sin_numero' });
+
+    const minutos = await cliente.minutosDesdeCliente(clienteId, userId);
+    if (minutos == null) return res.status(404).json({ ok: false, error: 'chat_inexistente' });
+    if (minutos >= VENTANA_HORAS * 60) return res.status(409).json({ ok: false, error: 'fuera_de_ventana' });
+
+    try {
+      await meta.sendWhatsAppFlow(datos.whatsappPhoneNumberId, userId, { flowId, cuerpo: mensaje, boton });
+    } catch (err) {
+      const e = err.response?.data?.error;
+      if (e?.code === 131047) return res.status(409).json({ ok: false, error: 'fuera_de_ventana' });
+      return res.status(502).json({ ok: false, error: 'formulario_error', detalle: e?.message || err.message });
+    }
+
+    await conversation.addMessage(clienteId, userId, 'assistant', `${mensaje}\n(Se envió el formulario «${nombre || 'Formulario'}» para completar)`, 'whatsapp', { enviadoPor });
+    logs.info('formulario_enviado', { clienteId, userId, usuario: enviadoPor, detalle: { flowId, nombre } });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[portal] Error enviando formulario:', err.message);
+    res.status(500).json({ ok: false, error: 'error_interno' });
+  }
+});
+
 // POST /portal/plantilla { clienteId, userId, plantilla, idioma, parametros, texto, enviadoPor, nuevoChat }
 // Avisos automáticos del Portal (pedido despachado, pago recibido…) fuera de la
 // ventana de 24 h: van como plantilla aprobada por Meta. `texto` es cómo quedó
@@ -111,6 +154,8 @@ router.post('/plantilla', async (req, res) => {
   const parametros = Array.isArray(req.body?.parametros) ? req.body.parametros.map(p => String(p ?? '').slice(0, 1000)) : [];
   const texto = typeof req.body?.texto === 'string' ? req.body.texto.trim().slice(0, MAX_LARGO) : '';
   const enviadoPor = typeof req.body?.enviadoPor === 'string' ? req.body.enviadoPor.slice(0, 255) : null;
+  // Campaña (envío masivo, solo el Portal): sin una fila de Logs por cada envío.
+  const campania = req.body?.campania === true && req.llave === 'portal';
 
   if (!clienteId || !userId || !/^[a-z0-9_]{1,512}$/.test(plantilla) || parametros.length > 10) {
     return res.status(400).json({ ok: false, error: 'datos_invalidos' });
@@ -124,17 +169,20 @@ router.post('/plantilla', async (req, res) => {
     // Igual que /enviar: solo a personas que ya le escribieron a este Cliente.
     if (!nuevoChat && (await cliente.minutosDesdeCliente(clienteId, userId)) == null) return res.status(404).json({ ok: false, error: 'chat_inexistente' });
 
+    let waMessageId = null;
     try {
-      await meta.sendWhatsAppTemplate(datos.whatsappPhoneNumberId, userId, plantilla, idioma, parametros);
+      waMessageId = await meta.sendWhatsAppTemplate(datos.whatsappPhoneNumberId, userId, plantilla, idioma, parametros, { silencioso: campania });
     } catch (err) {
       const detalle = err.response?.data?.error?.message || err.message;
       return res.status(502).json({ ok: false, error: 'plantilla_error', detalle });
     }
 
-    await conversation.addMessage(clienteId, userId, 'assistant', texto || `[Plantilla ${plantilla}]`, 'whatsapp', { enviadoPor });
-    console.log(`[portal] Plantilla ${plantilla} enviada a ${userId} (cliente ${clienteId})`);
-    logs.info('plantilla_enviada', { clienteId, userId, usuario: enviadoPor, detalle: { plantilla, texto: texto.slice(0, 1000) } });
-    res.json({ ok: true });
+    await conversation.addMessage(clienteId, userId, 'assistant', texto || `[Plantilla ${plantilla}]`, 'whatsapp', { enviadoPor, sinAviso: campania });
+    if (!campania) {
+      console.log(`[portal] Plantilla ${plantilla} enviada a ${userId} (cliente ${clienteId})`);
+      logs.info('plantilla_enviada', { clienteId, userId, usuario: enviadoPor, detalle: { plantilla, texto: texto.slice(0, 1000) } });
+    }
+    res.json({ ok: true, waMessageId });
   } catch (err) {
     console.error('[portal] Error enviando plantilla:', err.message);
     res.status(500).json({ ok: false, error: 'error_interno' });
@@ -142,13 +190,15 @@ router.post('/plantilla', async (req, res) => {
 });
 
 // POST /portal/email { clienteId, para, asunto, html, texto, remitente, responderA }
-// Mails que arma el Portal (ej. recuperación de carritos abandonados). Sale de la
-// cuenta de Gmail del bot (GMAIL_USER) con el nombre del negocio. Solo el Portal.
+// Mails que arma el Portal (ej. recuperación de carritos abandonados). Sale del
+// Gmail propio del Cliente (EmailConfig) o del de Ryu (GMAIL_USER) con el nombre del negocio. Solo el Portal.
 router.post('/email', async (req, res) => {
   if (req.llave !== 'portal') return res.status(403).json({ ok: false, error: 'no_autorizado' });
-  const clienteId = parseInt(req.body?.clienteId, 10);
+  // Sin clienteId: mail de la plataforma (invitación, recuperar contraseña). Sale
+  // siempre de la cuenta de Ryu (GMAIL_USER), nunca de la de un negocio.
+  const clienteId = parseInt(req.body?.clienteId, 10) || null;
   const { para, asunto, html, texto, remitente, responderA, imagenes } = req.body || {};
-  if (!clienteId || typeof para !== 'string' || typeof asunto !== 'string' || typeof html !== 'string' || html.length > 500000) {
+  if (typeof para !== 'string' || typeof asunto !== 'string' || typeof html !== 'string' || html.length > 500000) {
     return res.status(400).json({ ok: false, error: 'datos_invalidos' });
   }
   const r = await email.enviarEmail({ clienteId, para, asunto, html, texto: typeof texto === 'string' ? texto : '', remitente, responderA, imagenes });
@@ -157,6 +207,32 @@ router.post('/email', async (req, res) => {
     return res.status(r.error === 'email_sin_configurar' ? 503 : r.error === 'email_invalido' ? 400 : 502).json({ ok: false, error: r.error, detalle: r.detalle });
   }
   logs.info('email_portal_enviado', { clienteId, detalle: { para, asunto } });
+  res.json({ ok: true });
+});
+
+// POST /portal/email/probar { usuario, password, remitente }
+// El Cliente carga su Gmail en el Portal: se prueba entrando y mandándose un mail a
+// sí mismo antes de guardarlo. La contraseña no se guarda ni se loguea acá. Solo el Portal.
+router.post('/email/probar', async (req, res) => {
+  if (req.llave !== 'portal') return res.status(403).json({ ok: false, error: 'no_autorizado' });
+  const { usuario, password, remitente } = req.body || {};
+  if (typeof usuario !== 'string' || typeof password !== 'string' || !password || password.length > 100) {
+    return res.status(400).json({ ok: false, error: 'datos_invalidos' });
+  }
+  const r = await email.probarCuenta({ usuario, password, remitente });
+  if (!r.ok) {
+    logs.info('email_prueba_fallida', { detalle: { usuario, error: r.error, mensaje: r.detalle } });
+    return res.status(r.error === 'email_error' ? 502 : 400).json({ ok: false, error: r.error, detalle: r.detalle });
+  }
+  logs.info('email_prueba_ok', { detalle: { usuario } });
+  res.json({ ok: true });
+});
+
+// POST /portal/email/olvidar { clienteId }: el Cliente cambió su mail en el Portal
+// (que el próximo envío lea la configuración nueva, sin esperar el cache).
+router.post('/email/olvidar', (req, res) => {
+  if (req.llave !== 'portal') return res.status(403).json({ ok: false, error: 'no_autorizado' });
+  email.olvidarConfig(parseInt(req.body?.clienteId, 10) || null);
   res.json({ ok: true });
 });
 

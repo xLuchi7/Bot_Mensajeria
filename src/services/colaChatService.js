@@ -13,7 +13,9 @@
 
 const ESPERA_MS = 2000;
 const ESPERA_MAX_MS = 8000;
-const MAX_CONCURRENTES = 5;
+// Respuestas de Claude generándose a la vez (todas las conversaciones). Subirlo
+// según el límite de la cuenta de Anthropic (BOT_MAX_CONCURRENTES).
+const MAX_CONCURRENTES = parseInt(process.env.BOT_MAX_CONCURRENTES, 10) > 0 ? parseInt(process.env.BOT_MAX_CONCURRENTES, 10) : 5;
 const MAX_POR_MINUTO = 10;
 const MAX_POR_HORA = 60;
 

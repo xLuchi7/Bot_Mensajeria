@@ -16,11 +16,20 @@ async function resolveClienteIdByPhone(phoneNumber) {
 // si todavía no lo tenemos guardado (primer mensaje), por el número visible, que es
 // texto con formato y puede cambiar. Devuelve { clienteId, porTelefono }.
 let sinProcedurePorId = false;
+// Cada mensaje (y cada estado enviado/entregado/leído) resuelve su Cliente: se
+// guarda 1 min por phone_number_id (solo los encontrados).
+const porPhoneNumberId = new Map(); // phoneNumberId -> { clienteId, hasta }
 async function resolverCliente(phoneNumberId, displayPhoneNumber) {
+  const guardado = phoneNumberId ? porPhoneNumberId.get(String(phoneNumberId)) : null;
+  if (guardado && guardado.hasta > Date.now()) return { clienteId: guardado.clienteId, porTelefono: false };
   if (phoneNumberId && !sinProcedurePorId) {
     try {
       const r = await ejecutar('dbo.usp_Bot_ClienteResolverPorPhoneNumberId', { phoneNumberId: [sql.NVarChar(50), String(phoneNumberId)] });
-      if (r.recordset.length === 1) return { clienteId: r.recordset[0].id, porTelefono: false };
+      if (r.recordset.length === 1) {
+        porPhoneNumberId.set(String(phoneNumberId), { clienteId: r.recordset[0].id, hasta: Date.now() + 60 * 1000 });
+        if (porPhoneNumberId.size > 5000) porPhoneNumberId.delete(porPhoneNumberId.keys().next().value);
+        return { clienteId: r.recordset[0].id, porTelefono: false };
+      }
     } catch (err) {
       // Todavía no se corrió el SQL nuevo: se sigue con el número visible, como antes.
       if (/Could not find stored procedure/i.test(err.message)) sinProcedurePorId = true;
@@ -31,16 +40,45 @@ async function resolverCliente(phoneNumberId, displayPhoneNumber) {
   return { clienteId, porTelefono: Boolean(clienteId) };
 }
 
-async function getContextoNegocio(clienteId) {
-  const result = await ejecutar('dbo.usp_Bot_ClienteContexto', { clienteId: [sql.Int, clienteId] });
-  return result.recordset[0]?.contextoNegocio ?? null;
+// Cliente dueño de una cuenta de WhatsApp Business (avisos de Meta sobre
+// plantillas y formularios, que llegan por WABA y no por número). Cache 10 min.
+const porWaba = new Map(); // wabaId -> { clienteId, hasta }
+async function clientePorWaba(wabaId) {
+  if (!wabaId) return null;
+  const c = porWaba.get(String(wabaId));
+  if (c && c.hasta > Date.now()) return c.clienteId;
+  const r = await ejecutar('dbo.usp_Bot_ClientePorWaba', { wabaId: [sql.NVarChar(50), String(wabaId)] });
+  const clienteId = r.recordset[0]?.clienteId ?? null;
+  porWaba.set(String(wabaId), { clienteId, hasta: Date.now() + (clienteId ? 10 : 1) * 60 * 1000 });
+  if (porWaba.size > 5000) porWaba.delete(porWaba.keys().next().value);
+  return clienteId;
 }
 
+// Contexto y aprendizajes se leen en cada respuesta de Claude: se guardan 30 s por
+// Cliente (un cambio en el Portal tarda como mucho eso en llegar al bot).
+const CONTEXTO_CACHE_MS = 30 * 1000;
+function conCache(fn) {
+  const guardados = new Map(); // clienteId -> { valor, hasta }
+  return async (clienteId) => {
+    const g = guardados.get(clienteId);
+    if (g && g.hasta > Date.now()) return g.valor;
+    const valor = await fn(clienteId);
+    guardados.set(clienteId, { valor, hasta: Date.now() + CONTEXTO_CACHE_MS });
+    if (guardados.size > 5000) guardados.delete(guardados.keys().next().value);
+    return valor;
+  };
+}
+
+const getContextoNegocio = conCache(async (clienteId) => {
+  const result = await ejecutar('dbo.usp_Bot_ClienteContexto', { clienteId: [sql.Int, clienteId] });
+  return result.recordset[0]?.contextoNegocio ?? null;
+});
+
 // Pares pregunta → respuesta que el negocio cargó desde el portal (Aprendizajes).
-async function getAprendizajes(clienteId) {
+const getAprendizajes = conCache(async (clienteId) => {
   const result = await ejecutar('dbo.usp_Bot_AprendizajesActivos', { clienteId: [sql.Int, clienteId] });
   return result.recordset;
-}
+});
 
 async function getEmail(clienteId) {
   const result = await ejecutar('dbo.usp_Bot_ClienteEmail', { clienteId: [sql.Int, clienteId] });
@@ -134,4 +172,4 @@ async function pausarChat(clienteId, userId, por) {
   });
 }
 
-module.exports = { resolveClienteIdByPhone, resolverCliente, getContextoNegocio, getAprendizajes, getEmail, botPuedeResponder, guardarPhoneNumberId, getDatosEnvio, guardarNombrePerfil, minutosDesdeCliente, getNegocio, pausarChat };
+module.exports = { resolveClienteIdByPhone, resolverCliente, clientePorWaba, getContextoNegocio, getAprendizajes, getEmail, botPuedeResponder, guardarPhoneNumberId, getDatosEnvio, guardarNombrePerfil, minutosDesdeCliente, getNegocio, pausarChat };

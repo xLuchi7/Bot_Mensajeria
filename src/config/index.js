@@ -8,6 +8,9 @@ module.exports = {
     facebookToken: process.env.FACEBOOK_ACCESS_TOKEN,
     apiVersion: process.env.META_API_VERSION || 'v25.0',
   },
+  // Misma clave que TOKEN_ENC_KEY del Portal: para leer el token de WhatsApp de
+  // cada Cliente que se conectó solo (Embedded Signup) y su Gmail propio.
+  tokenEncKey: process.env.TOKEN_ENC_KEY,
   anthropic: {
     apiKey: process.env.ANTHROPIC_API_KEY,
     // Haiku 5.5: ~20 veces más barato que Sonnet 5 y le sobra para atención por WhatsApp.
@@ -48,8 +51,12 @@ module.exports = {
   email: {
     gmailUser: process.env.GMAIL_USER,
     gmailAppPassword: process.env.GMAIL_APP_PASSWORD,
-    // GMAIL_CUENTAS_CLIENTES (opcional): cuenta de Gmail propia por Cliente para
-    // los mails que arma el Portal (carritos abandonados), en vez de GMAIL_USER.
+    // Tope diario por cuenta de Gmail (Gmail corta en ~500). Pasado esto, los mails de
+    // los Clientes (carritos) se frenan hasta mañana; los de la plataforma (invitaciones) salen igual.
+    limiteDiario: parseInt(process.env.EMAIL_LIMITE_DIARIO, 10) > 0 ? parseInt(process.env.EMAIL_LIMITE_DIARIO, 10) : 480,
+    // GMAIL_CUENTAS_CLIENTES (opcional, viejo): cuenta de Gmail propia por Cliente.
+    // Ahora cada Cliente la carga solo en el Portal (tabla EmailConfig); esto queda
+    // de respaldo para los que no tienen fila ahí.
     // JSON: {"<clienteId>": {"user": "x@gmail.com", "pass": "<app password>"}}
     cuentasClientes: (() => {
       let cuentas;

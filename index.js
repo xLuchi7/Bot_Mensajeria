@@ -3,7 +3,7 @@ const path = require('path');
 const express = require('express');
 const webhookRoutes = require('./src/routes/webhook');
 const config = require('./src/config');
-const { getPool } = require('./src/services/db');
+const { getPool, conectada } = require('./src/services/db');
 const logs = require('./src/services/logService');
 
 // Tabla Logs: eventos del bot + todo console.warn/error. Se purga sola a los 7 días.
@@ -66,6 +66,16 @@ app.use('/portal', require('./src/routes/portal'));
 
 app.get('/', (_req, res) => {
   res.json({ status: 'ok', service: 'Bot Mensajeria' });
+});
+
+// Salud para Railway / monitoreo: /healthz = el proceso responde; /readyz = además hay base.
+app.get('/healthz', (_req, res) => res.set('Cache-Control', 'no-store').json({ ok: true }));
+app.get('/readyz', async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    if (await conectada()) return res.json({ ok: true, db: true });
+  } catch { /* sin base */ }
+  res.status(503).json({ ok: false, db: false });
 });
 
 app.get('/privacidad', (_req, res) => {

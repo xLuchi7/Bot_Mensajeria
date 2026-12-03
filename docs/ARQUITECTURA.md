@@ -13,7 +13,7 @@ Read the section you are touching before changing it.
 - `articuloService`: Articulos + Stock search, logs every search to `ConsultasArticulo` (with `stockAlConsultar`, NULL if no stock tracking or no match).
 - `pedidoService`: creates Pedido + DetallePedidos in one transaction; `buscarPedidosCliente` + `registrarConsultaPedido` (→ `ConsultasPedido`).
 - `escalamientoService` (`Escalamientos`), `emailService` (Gmail/nodemailer, no-op without `GMAIL_USER`), `dedupeService`, `logService`, `db.js` (pool singleton, resets on failure), `pasajesService`, `linkCompraService`, `portalAvisoService`.
-- `revisionService` ("revisión humana"): regex before Claude (asks for a person / insults / asks to cancel an order → tipo `accion_equipo`) + tool `pasar_a_revision_humana`. Replies `MENSAJE_ESPERA`, pauses the chat (`Chats.botActivo=0`, `revisionHumana=1`), logs an Escalamiento and WhatsApps `Clientes.telefonoAlertas` (template `ALERTA_PLANTILLA` outside the 24 h window).
+- `revisionService` ("revisión humana"): regex before Claude (asks for a person / insults / asks to cancel an order → tipo `accion_equipo`) + tool `pasar_a_revision_humana`. Replies `MENSAJE_ESPERA`, pauses the chat (`Chats.botActivo=0`, `revisionHumana=1`), logs an Escalamiento and WhatsApps `Clientes.telefonoAlertas` (outside the 24 h window: template `WhatsAppConexiones.plantillaAlerta` of that number, created by the Portal on connect, else `ALERTA_PLANTILLA`).
 
 ## Webhook flow
 1. Meta POSTs `/webhook` with `x-hub-signature-256`.
@@ -53,8 +53,25 @@ With Shopify and `ShopifyConexiones.linkCompra = 1` (`linkCompraService.getConfi
 Instagram/Facebook just log and skip today (`Clientes` has no page-ID column). To add one: token in `src/config/index.js` + `.env.example`; `sendXxxMessage()` in `metaService`; `processXxx(entry)` in `webhookController`; Cliente resolution in `clienteService` (new ID column).
 
 ## Meta webhook registration
-Callback `https://<domain>/webhook` (or `/webhook/whatsapp|instagram|facebook`), verify token `META_VERIFY_TOKEN`, field `messages`. Instagram uses the **Instagram App Secret** (App Dashboard → Instagram → "Clave secreta de la app de Instagram"), not the main App Secret; the wrong one gives persistent `signature mismatch`.
+Callback `https://<domain>/webhook` (or `/webhook/whatsapp|instagram|facebook`), verify token `META_VERIFY_TOKEN`, fields `messages`, `message_template_status_update` and `flows` (template/Flow status → Logs `plantilla_estado`/`formulario_estado` + Portal event, Cliente resolved by WABA). Instagram uses the **Instagram App Secret** (App Dashboard → Instagram → "Clave secreta de la app de Instagram"), not the main App Secret; the wrong one gives persistent `signature mismatch`.
 
 ## Environment variables
-`META_APP_SECRET`, `META_VERIFY_TOKEN`, `WHATSAPP_ACCESS_TOKEN` / `INSTAGRAM_ACCESS_TOKEN` / `FACEBOOK_ACCESS_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_MODEL` (default `claude-haiku-5-5`; Sonnet ~20x cost), `CLAUDE_EFFORT` (`low` default; thinking counts against `MAX_TOKENS`, default 2048), `ALERTA_PLANTILLA` / `ALERTA_PLANTILLA_IDIOMA` (`{{1}}` number, `{{2}}` reason), `MAX_HISTORY` (20), `CONVERSACION_NUEVA_HORAS` (4), `DB_SERVER` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` / `DB_PORT`, `GMAIL_USER` / `GMAIL_APP_PASSWORD`, `GMAIL_CUENTAS_CLIENTES` (JSON `{"<clienteId>": {"user","pass"}}` for Portal mails), `PORTAL_API_TOKEN` (= Portal's `BOT_API_TOKEN`), `PORTAL_URL` (no trailing `/`; `portalAvisoService` posts `{PORTAL_URL}/api/interno/eventos`, fire-and-forget).
+`META_APP_SECRET`, `META_VERIFY_TOKEN`, `WHATSAPP_ACCESS_TOKEN` / `INSTAGRAM_ACCESS_TOKEN` / `FACEBOOK_ACCESS_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_MODEL` (default `claude-haiku-5-5`; Sonnet ~20x cost), `CLAUDE_EFFORT` (`low` default; thinking counts against `MAX_TOKENS`, default 2048), `ALERTA_PLANTILLA` / `ALERTA_PLANTILLA_IDIOMA` (`{{1}}` number, `{{2}}` reason), `MAX_HISTORY` (20), `CONVERSACION_NUEVA_HORAS` (4), `DB_SERVER` / `DB_NAME` / `DB_USER` / `DB_PASSWORD` / `DB_PORT`, `GMAIL_USER` / `GMAIL_APP_PASSWORD`, `GMAIL_CUENTAS_CLIENTES` (legacy JSON `{"<clienteId>": {"user","pass"}}`, only for Clientes without an `EmailConfig` row), `EMAIL_LIMITE_DIARIO` (480 per Gmail account/day; Cliente mails stop, platform mails still go), `TOKEN_ENC_KEY` (**same as the Portal**: decrypts per-Cliente WhatsApp tokens and Gmail app passwords; without it everything uses the global token / `GMAIL_USER`), `PORTAL_API_TOKEN` (= Portal's `BOT_API_TOKEN`), `PORTAL_URL` (no trailing `/`; `portalAvisoService` posts `{PORTAL_URL}/api/interno/eventos`, fire-and-forget).
 Azure SQL firewall must allow Railway's outbound IP ("Allow Azure services" doesn't cover it).
+
+
+## Per-Cliente WhatsApp and mail (Portal self-serve)
+- `metaService.conexionDe(phoneNumberId)` → `usp_Bot_WhatsAppConexion` (5 min cache, 1 min when missing): the Cliente's own business token (Embedded Signup, encrypted by the Portal) used by `postWhatsApp` and `sendTypingIndicator`. No row / no key / error 190 → global `WHATSAPP_ACCESS_TOKEN` (Tech Provider).
+- `emailService.cuentaDe(clienteId)` → `usp_Bot_EmailConfig` (1 min cache, `/portal/email/olvidar` clears it): `gmail` = the Cliente's Gmail + app password (decrypted with `cryptoService`), `ryu` = `GMAIL_USER` with the business name. Rejected own password (EAUTH/535) → `usp_Bot_EmailConfigError` + that mail goes through `GMAIL_USER`. Daily counter `usp_Bot_EmailEnvioSumar` / `usp_Bot_EmailEnviosHoy`. `/portal/email/probar` tests credentials without storing them.
+
+## DB pool and health
+- `db.js`: explicit pool (`DB_POOL_MAX`, default 30) and 2 retries only for transient errors where the procedure did not run (`ConnectionError`, Azure 4060/40501/40613/49918-49920/10928/10929). Request timeouts are never retried (the proc may have written).
+- `GET /healthz` (process up) and `GET /readyz` (DB connected, 503 otherwise). Railway Healthcheck Path: `/healthz` (`/readyz` would fail deploys while Azure SQL wakes up); `/readyz` for external monitoring.
+
+## Forms (WhatsApp Flows)
+- `POST /portal/formulario` sends an interactive `flow` message (Flow created in the Cliente's WABA by the Portal). The completed form arrives as `interactive.nfm_reply`: `formularioService.registrarRespuesta` stores it in `FlowRespuestas` and returns a readable text that is saved as the user's message (Portal event `formulario`).
+
+## Campaigns (Portal → /portal/plantilla)
+- The Portal sends campaign messages through `POST /portal/plantilla` with `campania: true` (Portal key only): returns `{ ok, waMessageId }`, no per-send log, `addMessage(..., { sinAviso: true })`.
+- Message statuses (`sent/delivered/read/failed`) go to `campaniaService.registrarEstado`, batched every 5 s into `usp_Bot_CampaniaEstados` (forward-only). Only `failed` is logged (`whatsapp_failed`): no more one Logs row per status.
+- Opt-out: after saving an incoming message, `campaniaService.entrante` calls `usp_Bot_CampaniaEntrante` (marks the last campaign send within 3 days as `respondido`). BAJA / "Dejar de recibir" (normalized keyword set) → `ContactosBaja` + confirmation; ALTA → removed. Applies only if the user ever received a campaign from that Cliente; then the bot does not call Claude for that message.

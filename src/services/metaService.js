@@ -1,6 +1,8 @@
 const axios = require('axios');
 const config = require('../config');
 const logs = require('./logService');
+const { ejecutar, sql } = require('./db');
+const { descifrar } = require('./cryptoService');
 
 const BASE = `https://graph.facebook.com/${config.meta.apiVersion}`;
 // Sin timeout, una llamada colgada a Meta dejaba trabada la respuesta de ese chat.
@@ -25,6 +27,53 @@ function partirTexto(texto) {
   return partes;
 }
 
+// ── Conexión de WhatsApp de cada Cliente ────────────────────────────────────
+// Los Clientes que conectaron su número solos desde el Portal (Embedded Signup)
+// tienen su propio token (WhatsAppConexiones.tokenEnc, cifrado con TOKEN_ENC_KEY)
+// y su plantilla de alertas. Los conectados antes por Ryu no tienen fila: usan el
+// token del Tech Provider (WHATSAPP_ACCESS_TOKEN) y ALERTA_PLANTILLA.
+const CONEXION_TTL_MS = 5 * 60 * 1000;
+const CONEXION_ERROR_TTL_MS = 60 * 1000;
+const conexiones = new Map(); // phoneNumberId -> { valor, hasta }
+
+async function conexionDe(phoneNumberId) {
+  const id = String(phoneNumberId || '');
+  const c = conexiones.get(id);
+  if (c && c.hasta > Date.now()) return c.valor;
+  let valor = null;
+  let ttl = CONEXION_TTL_MS;
+  try {
+    const r = await ejecutar('dbo.usp_Bot_WhatsAppConexion', { phoneNumberId: [sql.NVarChar(50), id] });
+    const fila = r.recordset[0];
+    if (fila) {
+      let token = null;
+      try {
+        token = descifrar(fila.tokenEnc);
+      } catch (err) {
+        console.error(`[whatsapp] No se pudo descifrar el token del número ${id} (¿TOKEN_ENC_KEY distinta a la del Portal?): ${err.message}`);
+      }
+      valor = { clienteId: fila.clienteId, token, plantillaAlerta: fila.plantillaAlerta || null, idiomaAlerta: fila.idiomaAlerta || null };
+    }
+  } catch (err) {
+    // Ej. el SQL de WhatsAppConexiones todavía no se corrió: sigue con lo global.
+    console.error('[whatsapp] No se pudo leer la conexión del número:', err.message);
+    ttl = CONEXION_ERROR_TTL_MS;
+  }
+  // Sin fila: puede ser un número recién conectado que todavía no se guardó.
+  if (!valor) ttl = Math.min(ttl, CONEXION_ERROR_TTL_MS);
+  conexiones.set(id, { valor, hasta: Date.now() + ttl });
+  return valor;
+}
+
+function olvidarConexion(phoneNumberId) {
+  if (phoneNumberId) conexiones.delete(String(phoneNumberId));
+  else conexiones.clear();
+}
+
+async function tokenDe(phoneNumberId) {
+  return (await conexionDe(phoneNumberId))?.token || config.meta.whatsappToken;
+}
+
 function logApiError(platform, err) {
   const status = err.response?.status;
   const data   = JSON.stringify(err.response?.data ?? {});
@@ -32,16 +81,27 @@ function logApiError(platform, err) {
 }
 
 // Manda un mensaje por la Cloud API y lo deja en Logs (OK con el id de WhatsApp,
-// o el error de Meta con su código). Tira el error para que el que llama decida.
+// o el error de Meta con su código). Devuelve el id de WhatsApp del mensaje (wamid).
+// Tira el error para que el que llama decida.
 async function postWhatsApp(phoneNumberId, to, tipo, cuerpo, detalleLog) {
   const inicio = Date.now();
+  const payload = { messaging_product: 'whatsapp', recipient_type: 'individual', to: normalizeArgentinaNumber(to), type: tipo, ...cuerpo };
   try {
-    const { data } = await http.post(
-      `${BASE}/${phoneNumberId}/messages`,
-      { messaging_product: 'whatsapp', recipient_type: 'individual', to: normalizeArgentinaNumber(to), type: tipo, ...cuerpo },
-      { headers: { Authorization: `Bearer ${config.meta.whatsappToken}` } }
-    );
-    logs.info(`whatsapp_envio_${tipo}`, { userId: to, duracionMs: Date.now() - inicio, detalle: { ...detalleLog, waMessageId: data?.messages?.[0]?.id ?? null } });
+    const token = await tokenDe(phoneNumberId);
+    let data;
+    try {
+      ({ data } = await http.post(`${BASE}/${phoneNumberId}/messages`, payload, { headers: { Authorization: `Bearer ${token}` } }));
+    } catch (err) {
+      // Token propio del Cliente vencido o revocado (190): se reintenta con el del
+      // Tech Provider, que también tiene acceso a las WABAs conectadas con Embedded Signup.
+      if (err.response?.data?.error?.code !== 190 || !config.meta.whatsappToken || token === config.meta.whatsappToken) throw err;
+      logs.warn('whatsapp_token_cliente_invalido', { detalle: { phoneNumberId, mensaje: err.response.data.error.message } });
+      ({ data } = await http.post(`${BASE}/${phoneNumberId}/messages`, payload, { headers: { Authorization: `Bearer ${config.meta.whatsappToken}` } }));
+    }
+    const waMessageId = data?.messages?.[0]?.id ?? null;
+    // detalleLog null = envío masivo (campañas): solo se loguean los errores.
+    if (detalleLog) logs.info(`whatsapp_envio_${tipo}`, { userId: to, duracionMs: Date.now() - inicio, detalle: { ...detalleLog, waMessageId } });
+    return waMessageId;
   } catch (err) {
     const e = err.response?.data?.error;
     logs.error(`whatsapp_envio_${tipo}_error`, {
@@ -76,7 +136,7 @@ async function sendTypingIndicator(phoneNumberId, messageId) {
         message_id: messageId,
         typing_indicator: { type: 'text' },
       },
-      { headers: { Authorization: `Bearer ${config.meta.whatsappToken}` } }
+      { headers: { Authorization: `Bearer ${await tokenDe(phoneNumberId)}` } }
     );
   } catch (err) {
     logApiError('whatsapp', err);
@@ -107,6 +167,27 @@ async function sendWhatsAppCtaUrl(phoneNumberId, to, { url, encabezado, cuerpo, 
   await postWhatsApp(phoneNumberId, to, 'interactive', { interactive }, { url, texto: cuerpo });
 }
 
+// Formulario de WhatsApp (Flow publicado): mensaje con un botón que lo abre.
+// flow_token = ryu_<flowId>: vuelve en la respuesta (nfm_reply) y dice de qué formulario es.
+async function sendWhatsAppFlow(phoneNumberId, to, { flowId, cuerpo, boton }) {
+  const interactive = {
+    type: 'flow',
+    body: { text: String(cuerpo).slice(0, 1024) },
+    action: {
+      name: 'flow',
+      parameters: {
+        flow_message_version: '3',
+        flow_token: `ryu_${flowId}`,
+        flow_id: String(flowId),
+        flow_cta: String(boton || 'Completar').slice(0, 20),
+        flow_action: 'navigate',
+        flow_action_payload: { screen: 'FORMULARIO' },
+      },
+    },
+  };
+  return postWhatsApp(phoneNumberId, to, 'interactive', { interactive }, { formulario: String(flowId), texto: cuerpo });
+}
+
 async function sendInstagramMessage(pageId, recipientId, text) {
   try {
     await http.post(
@@ -135,12 +216,12 @@ async function sendFacebookMessage(pageId, recipientId, text) {
 
 // Plantilla aprobada por Meta: es lo único que se puede mandar pasadas las 24 h
 // desde el último mensaje del cliente. `parametros` llena {{1}}, {{2}}… del cuerpo.
-async function sendWhatsAppTemplate(phoneNumberId, to, nombre, idioma, parametros = []) {
+async function sendWhatsAppTemplate(phoneNumberId, to, nombre, idioma, parametros = [], { silencioso = false } = {}) {
   const template = { name: nombre, language: { code: idioma } };
   if (parametros.length) {
     template.components = [{ type: 'body', parameters: parametros.map(p => ({ type: 'text', text: String(p) })) }];
   }
-  await postWhatsApp(phoneNumberId, to, 'template', { template }, { plantilla: nombre, idioma, parametros });
+  return postWhatsApp(phoneNumberId, to, 'template', { template }, silencioso ? null : { plantilla: nombre, idioma, parametros });
 }
 
-module.exports = { sendTypingIndicator, sendWhatsAppMessage, sendWhatsAppImage, sendWhatsAppCtaUrl, sendWhatsAppTemplate, sendInstagramMessage, sendFacebookMessage };
+module.exports = { conexionDe, olvidarConexion, sendTypingIndicator, sendWhatsAppMessage, sendWhatsAppImage, sendWhatsAppCtaUrl, sendWhatsAppFlow, sendWhatsAppTemplate, sendInstagramMessage, sendFacebookMessage };

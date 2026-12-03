@@ -3,6 +3,8 @@ const path = require('path');
 const nodemailer = require('nodemailer');
 const config = require('../config');
 const logs = require('./logService');
+const { ejecutar, sql } = require('./db');
+const { descifrar } = require('./cryptoService');
 
 const LOGO_PATH = path.join(__dirname, '../../assets/logo.png');
 
@@ -139,22 +141,97 @@ async function enviarNotificacionPedido(email, pedidoId, items, total) {
       ],
     });
     console.log(`[email] Notificación del pedido #${pedidoId} enviada a ${email}`);
+    await sumarEnvio(config.email.gmailUser, null);
     logs.info('email_pedido_enviado', { detalle: { pedidoId, email, total, items: items.length } });
   } catch (err) {
     console.error('[email] Error al enviar notificación de pedido:', err.message);
   }
 }
 
-// Cuentas de Gmail propias por Cliente (GMAIL_CUENTAS_CLIENTES): un transporter
-// por cuenta, creado la primera vez que se usa.
-const transportersCliente = new Map();
-function cuentaDe(clienteId) {
-  const c = config.email.cuentasClientes?.[String(clienteId)];
-  if (!c?.user || !c?.pass) return { transporter, user: config.email.gmailUser };
-  if (!transportersCliente.has(c.user)) {
-    transportersCliente.set(c.user, nodemailer.createTransport({ service: 'gmail', auth: { user: c.user, pass: c.pass } }));
+// ── Cuenta con la que sale el mail de cada Cliente ──────────────────────────
+// EmailConfig (la carga el Cliente en Integraciones del Portal): 'ryu' = el Gmail de
+// la plataforma (GMAIL_USER) con el nombre del negocio; 'gmail' = su propio Gmail con
+// contraseña de aplicación (cifrada con TOKEN_ENC_KEY). Sin fila: GMAIL_CUENTAS_CLIENTES
+// (viejo) o el de la plataforma.
+const CONFIG_TTL_MS = 60 * 1000;
+const configs = new Map(); // clienteId -> { valor, hasta }
+const transporters = new Map(); // "usuario|pass" -> transporter
+
+function transporterDe(user, pass) {
+  const clave = `${user}|${pass}`;
+  if (!transporters.has(clave)) {
+    transporters.set(clave, nodemailer.createTransport({ service: 'gmail', auth: { user, pass } }));
   }
-  return { transporter: transportersCliente.get(c.user), user: c.user };
+  return transporters.get(clave);
+}
+
+async function configDe(clienteId) {
+  const c = configs.get(clienteId);
+  if (c && c.hasta > Date.now()) return c.valor;
+  let valor = null;
+  try {
+    const r = await ejecutar('dbo.usp_Bot_EmailConfig', { clienteId: [sql.Int, clienteId] });
+    valor = r.recordset[0] ?? null;
+  } catch (err) {
+    // Ej. el SQL de EmailConfig todavía no se corrió: sigue como antes.
+    console.error('[email] No se pudo leer la configuración de mail:', err.message);
+  }
+  configs.set(clienteId, { valor, hasta: Date.now() + CONFIG_TTL_MS });
+  return valor;
+}
+
+const cuentaRyu = (nombreRemitente = null) => ({ transporter, user: config.email.gmailUser, propia: false, nombreRemitente });
+
+async function cuentaDe(clienteId) {
+  if (!clienteId) return cuentaRyu();
+  const cfg = await configDe(clienteId);
+  if (cfg?.modo === 'gmail' && cfg.usuario && cfg.passwordEnc) {
+    let pass = null;
+    try {
+      pass = descifrar(cfg.passwordEnc);
+    } catch (err) {
+      console.error(`[email] No se pudo descifrar la contraseña del Cliente ${clienteId} (¿TOKEN_ENC_KEY distinta a la del Portal?): ${err.message}`);
+    }
+    if (pass) return { transporter: transporterDe(cfg.usuario, pass), user: cfg.usuario, propia: true, nombreRemitente: cfg.nombreRemitente || null };
+    logs.warn('email_cuenta_ilegible', { clienteId, detalle: 'Se usa el Gmail de la plataforma (falta TOKEN_ENC_KEY o es distinta a la del Portal)' });
+    return cuentaRyu(cfg.nombreRemitente || null);
+  }
+  if (cfg) return cuentaRyu(cfg.nombreRemitente || null);
+  const viejo = config.email.cuentasClientes?.[String(clienteId)];
+  if (viejo?.user && viejo?.pass) return { transporter: transporterDe(viejo.user, viejo.pass), user: viejo.user, propia: true, nombreRemitente: null, legado: true };
+  return cuentaRyu();
+}
+
+// Gmail rechazó usuario/contraseña (la revocaron, cambiaron la clave de la cuenta…).
+const esErrorDeCuenta = err => err?.code === 'EAUTH' || [534, 535].includes(err?.responseCode);
+
+async function marcarErrorCuenta(clienteId, mensaje) {
+  configs.delete(clienteId);
+  await ejecutar('dbo.usp_Bot_EmailConfigError', { clienteId: [sql.Int, clienteId], error: [sql.NVarChar(500), String(mensaje).slice(0, 500)] })
+    .catch(err => console.error('[email] No se pudo guardar el error de la cuenta:', err.message));
+}
+
+// Contador diario por cuenta (Gmail corta en ~500 por día).
+async function enviadosHoy(cuenta) {
+  try {
+    const r = await ejecutar('dbo.usp_Bot_EmailEnviosHoy', { cuenta: [sql.NVarChar(200), cuenta] });
+    return r.recordset[0]?.cantidad ?? 0;
+  } catch {
+    return 0; // sin la tabla todavía: no frena
+  }
+}
+
+async function sumarEnvio(cuenta, clienteId) {
+  try {
+    const r = await ejecutar('dbo.usp_Bot_EmailEnvioSumar', { cuenta: [sql.NVarChar(200), cuenta] });
+    const total = r.recordset[0]?.cantidad ?? 0;
+    const aviso = Math.floor(config.email.limiteDiario * 0.8);
+    if (total === aviso || total === config.email.limiteDiario) {
+      logs.warn('email_cuota_cerca', { clienteId, detalle: { cuenta, enviadosHoy: total, limite: config.email.limiteDiario, ayuda: 'Con muchos Clientes en el Gmail de Ryu, pasar a un proveedor transaccional (Resend/Brevo)' } });
+    }
+  } catch (err) {
+    console.error('[email] No se pudo sumar el envío:', err.message);
+  }
 }
 
 // Mail armado por Portal_Mensajeria (ej. recuperación de carritos abandonados de
@@ -175,27 +252,73 @@ function adjuntosInline(imagenes) {
   return lista.length ? lista : undefined;
 }
 
+const limpiarNombre = n => String(n || 'Bot Mensajería').replace(/["\r\n<>]/g, '').slice(0, 100);
+
 async function enviarEmail({ clienteId, para, asunto, html, texto, remitente, responderA, imagenes }) {
-  const { transporter, user } = cuentaDe(clienteId);
-  if (!transporter) return { ok: false, error: 'email_sin_configurar' };
+  let cuenta = await cuentaDe(clienteId);
+  if (!cuenta.transporter) return { ok: false, error: 'email_sin_configurar' };
   if (!ES_UN_EMAIL.test(String(para || '').trim())) return { ok: false, error: 'email_invalido' };
-  const nombre = String(remitente || 'Bot Mensajería').replace(/["\r\n<>]/g, '').slice(0, 100);
+  // Tope diario: solo para los mails de los Clientes (los de la plataforma, como una
+  // invitación, salen igual).
+  if (clienteId && await enviadosHoy(cuenta.user) >= config.email.limiteDiario) {
+    return { ok: false, error: 'email_cupo_diario', detalle: `${cuenta.user} ya mandó ${config.email.limiteDiario} mails hoy` };
+  }
   const replyTo = responderA && ES_UN_EMAIL.test(String(responderA).trim()) ? String(responderA).trim() : undefined;
+  const mail = c => ({
+    from: `"${limpiarNombre(c.nombreRemitente || remitente)}" <${c.user}>`,
+    to: String(para).trim(),
+    replyTo,
+    subject: String(asunto || '').replace(/[\r\n]/g, ' ').slice(0, 200),
+    html,
+    text: texto || undefined,
+    attachments: adjuntosInline(imagenes),
+  });
   try {
-    const info = await transporter.sendMail({
-      from: `"${nombre}" <${user}>`,
-      to: String(para).trim(),
-      replyTo,
-      subject: String(asunto || '').replace(/[\r\n]/g, ' ').slice(0, 200),
-      html,
-      text: texto || undefined,
-      attachments: adjuntosInline(imagenes),
-    });
-    return { ok: true, messageId: info.messageId };
+    let info;
+    try {
+      info = await cuenta.transporter.sendMail(mail(cuenta));
+    } catch (err) {
+      // Su Gmail rechazó la contraseña: se avisa en el Portal y este mail sale igual por el de la plataforma.
+      if (!cuenta.propia || !esErrorDeCuenta(err) || !transporter) throw err;
+      logs.warn('email_cuenta_rechazada', { clienteId, detalle: { cuenta: cuenta.user, error: err.message } });
+      if (!cuenta.legado) await marcarErrorCuenta(clienteId, 'Gmail rechazó la contraseña de aplicación: generá una nueva y volvé a cargarla.');
+      cuenta = cuentaRyu(cuenta.nombreRemitente);
+      info = await cuenta.transporter.sendMail(mail(cuenta));
+    }
+    await sumarEnvio(cuenta.user, clienteId);
+    return { ok: true, messageId: info.messageId, cuenta: cuenta.user };
   } catch (err) {
     console.error('[email] Error al enviar mail del portal:', err.message);
     return { ok: false, error: 'email_error', detalle: err.message };
   }
 }
 
-module.exports = { enviarNotificacionPedido, enviarEmail };
+// Prueba una cuenta de Gmail antes de que el Portal la guarde: entra con esa
+// contraseña de aplicación y se manda un mail a sí misma. No guarda nada.
+// Devuelve { ok } o { ok: false, error: 'email_auth' | 'email_error' | 'email_invalido', detalle }.
+async function probarCuenta({ usuario, password, remitente }) {
+  if (!ES_UN_EMAIL.test(String(usuario || '').trim())) return { ok: false, error: 'email_invalido' };
+  const user = String(usuario).trim();
+  const prueba = nodemailer.createTransport({ service: 'gmail', auth: { user, pass: String(password || '') } });
+  try {
+    await prueba.sendMail({
+      from: `"${limpiarNombre(remitente)}" <${user}>`,
+      to: user,
+      subject: 'Tu Gmail quedó conectado',
+      text: 'Este es un mail de prueba de Ryu Hub. Desde ahora, los mails de tu negocio (como los de carritos abandonados) salen desde esta cuenta.',
+      html: '<p style="font-family:Arial,sans-serif;font-size:15px;color:#14172b">Este es un mail de prueba de <strong>Ryu Hub</strong>.</p><p style="font-family:Arial,sans-serif;font-size:14px;color:#4b5063">Desde ahora, los mails de tu negocio (como los de carritos abandonados) salen desde esta cuenta.</p>',
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: esErrorDeCuenta(err) ? 'email_auth' : 'email_error', detalle: err.message };
+  } finally {
+    prueba.close();
+  }
+}
+
+function olvidarConfig(clienteId) {
+  if (clienteId) configs.delete(Number(clienteId));
+  else configs.clear();
+}
+
+module.exports = { enviarNotificacionPedido, enviarEmail, probarCuenta, olvidarConfig };

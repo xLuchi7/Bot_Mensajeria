@@ -11,6 +11,8 @@ const logs = require('../services/logService');
 const cola = require('../services/colaChatService');
 const portalAviso = require('../services/portalAvisoService');
 const horario = require('../services/horarioService');
+const formularios = require('../services/formularioService');
+const campanias = require('../services/campaniaService');
 
 // Lo que va a Claude por mensaje: un texto gigante gasta tokens sin sumar nada.
 const MAX_TEXTO_CLAUDE = 2000;
@@ -97,6 +99,10 @@ async function processWhatsApp(entry) {
       await procesarEcos(change.value || {});
       continue;
     }
+    if (change.field === 'message_template_status_update' || change.field === 'flows') {
+      await procesarAvisoMeta(entry.id, change.field, change.value || {});
+      continue;
+    }
     if (change.field !== 'messages') continue;
 
     const { metadata, messages = [], contacts = [], statuses = [] } = change.value || {};
@@ -108,9 +114,13 @@ async function processWhatsApp(entry) {
       continue;
     }
 
-    // Estados de lo que mandamos (enviado / entregado / leído / falló).
+    // Estados de lo que mandamos (enviado / entregado / leído / falló): las campañas
+    // los guardan de a lotes; en Logs solo quedan los que fallaron (los demás eran
+    // la mayor parte de la tabla y no se miraban).
     for (const st of statuses) {
-      logs.registrar(st.status === 'failed' ? 'error' : 'info', `whatsapp_${st.status}`, {
+      campanias.registrarEstado(st);
+      if (st.status !== 'failed') continue;
+      logs.registrar('error', 'whatsapp_failed', {
         clienteId,
         userId: st.recipient_id,
         detalle: { waMessageId: st.id, estado: st.status, timestamp: st.timestamp, errores: st.errors, conversacion: st.conversation, precio: st.pricing },
@@ -171,11 +181,58 @@ async function procesarEcos({ metadata, message_echoes: ecos = [] }) {
   }
 }
 
+// Avisos de Meta por WABA (entry.id): una plantilla o un formulario cambió de
+// estado (aprobada, rechazada, pausada…). Hay que tener suscriptos los campos
+// message_template_status_update y flows en el webhook de la app de Meta.
+// Queda en Logs y la pantalla abierta del Portal se actualiza.
+const ESTADOS_MALOS = new Set(['REJECTED', 'DISABLED', 'PAUSED', 'FLAGGED', 'BLOCKED', 'THROTTLED']);
+
+async function procesarAvisoMeta(wabaId, campo, valor) {
+  const clienteId = await cliente.clientePorWaba(wabaId).catch(err => {
+    console.error('[whatsapp] No se pudo resolver el Cliente de la WABA:', err.message);
+    return null;
+  });
+  if (!clienteId) {
+    console.warn(`[whatsapp] Aviso ${campo} de una WABA sin Cliente (${wabaId}) — se ignora`);
+    return;
+  }
+  if (campo === 'flows') {
+    const estado = valor.new_status || valor.event || null;
+    logs.registrar(ESTADOS_MALOS.has(estado) ? 'warn' : 'info', 'formulario_estado', {
+      clienteId,
+      detalle: { flowId: valor.flow_id ?? null, evento: valor.event ?? null, antes: valor.old_status ?? null, estado, mensaje: valor.message ?? null },
+    });
+    portalAviso.avisar(clienteId, 'formulario');
+    return;
+  }
+  logs.registrar(ESTADOS_MALOS.has(valor.event) ? 'warn' : 'info', 'plantilla_estado', {
+    clienteId,
+    detalle: { nombre: valor.message_template_name ?? null, idioma: valor.message_template_language ?? null, estado: valor.event ?? null, motivo: valor.reason ?? null },
+  });
+  portalAviso.avisar(clienteId, 'plantilla');
+}
+
+// Lo que escribió (o tocó) la persona, como texto. null = tipo que el bot no lee
+// (audio, foto, ubicación…). Formulario completado: { formulario } (se guarda aparte).
+function entradaDe(msg) {
+  if (msg.type === 'text') return msg.text?.body ? { texto: msg.text.body } : null;
+  // Botón de respuesta rápida de una plantilla.
+  if (msg.type === 'button') return msg.button?.text ? { texto: msg.button.text } : null;
+  if (msg.type === 'interactive') {
+    const i = msg.interactive || {};
+    if (i.type === 'button_reply' && i.button_reply?.title) return { texto: i.button_reply.title };
+    if (i.type === 'list_reply' && i.list_reply?.title) return { texto: i.list_reply.title };
+    if (i.type === 'nfm_reply' && i.nfm_reply) return { formulario: i.nfm_reply };
+  }
+  return null;
+}
+
 async function procesarMensajeWhatsApp(clienteId, phoneNumberId, msg, contacts) {
   const userId = msg.from;
   const nombrePerfil = contacts.find(c => c.wa_id === userId)?.profile?.name;
 
-  if (msg.type !== 'text') {
+  const entrada = entradaDe(msg);
+  if (!entrada) {
     console.log(`[whatsapp] Ignored non-text message type: ${msg.type}`);
     logs.info('mensaje_no_texto', { detalle: { waMessageId: msg.id, tipo: msg.type, nombrePerfil, contenido: msg[msg.type] ?? null } });
     return;
@@ -187,11 +244,16 @@ async function procesarMensajeWhatsApp(clienteId, phoneNumberId, msg, contacts) 
     return;
   }
 
-  const text = msg.text?.body;
+  let text = entrada.texto;
+  if (entrada.formulario) {
+    text = await formularios.registrarRespuesta(clienteId, userId, entrada.formulario, msg.id);
+    logs.info('formulario_respondido', { detalle: { waMessageId: msg.id } });
+    portalAviso.avisar(clienteId, 'formulario', userId);
+  }
   if (!text) return;
 
   console.log(`[whatsapp] Message from ${userId}: "${text.slice(0, 60)}"`);
-  logs.info('mensaje_recibido', { detalle: { waMessageId: msg.id, texto: text, nombrePerfil, timestamp: msg.timestamp, phoneNumberId } });
+  logs.info('mensaje_recibido', { detalle: { waMessageId: msg.id, tipo: msg.type, texto: text, nombrePerfil, timestamp: msg.timestamp, phoneNumberId } });
 
   // Bot apagado (general o para este chat): guardamos el mensaje igual para
   // que el Cliente lo vea en el Portal, pero no llamamos a Claude ni respondemos.
@@ -206,6 +268,19 @@ async function procesarMensajeWhatsApp(clienteId, phoneNumberId, msg, contacts) 
 
   // El mensaje se guarda siempre al llegar (lo ve el portal), responda o no el bot.
   const mensajeId = await conversation.addMessage(clienteId, userId, 'user', text, 'whatsapp');
+
+  // Campañas: "respondió" y la baja (BAJA / ALTA). La baja se confirma acá, sin pasar por el bot.
+  const campania = await campanias.entrante(clienteId, userId, text);
+  if (campania) {
+    logs.info(campania.tipo === 'baja' ? 'contacto_baja' : 'contacto_alta', { detalle: { waMessageId: msg.id } });
+    try {
+      await meta.sendWhatsAppMessage(phoneNumberId, userId, campania.respuesta);
+      await conversation.addMessage(clienteId, userId, 'assistant', campania.respuesta, 'whatsapp');
+    } catch (err) {
+      console.error('[whatsapp] No se pudo confirmar la baja/alta:', err.message);
+    }
+    return;
+  }
 
   if (!estadoBot.puede) {
     console.log(`[whatsapp] Sin respuesta a ${userId}: ${estadoBot.motivo}`);

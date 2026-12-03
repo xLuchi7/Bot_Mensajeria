@@ -14,7 +14,13 @@ const linkCompra = require('./linkCompraService');
 const { costoUsd } = require('../config/precios');
 const { aWhatsApp } = require('./formatoWhatsApp');
 
-const client = new Anthropic({ apiKey: config.anthropic.apiKey });
+// Timeout explícito: el default del SDK es 10 min y una llamada colgada ocupaba un
+// lugar de la cola (MAX_CONCURRENTES) todo ese tiempo. maxRetries: reintenta 429/5xx.
+const client = new Anthropic({
+  apiKey: config.anthropic.apiKey,
+  timeout: parseInt(process.env.ANTHROPIC_TIMEOUT_MS, 10) > 0 ? parseInt(process.env.ANTHROPIC_TIMEOUT_MS, 10) : 90 * 1000,
+  maxRetries: 2,
+});
 const BASE_PROMPT = fs.readFileSync(path.join(__dirname, '../../prompts/base.txt'), 'utf8');
 // Perfil 'pasajes' (Clientes.tipoNegocio): otro prompt base y otras tools (pasajesService).
 const PROMPT_PASAJES = fs.readFileSync(path.join(__dirname, '../../prompts/pasajes.txt'), 'utf8');

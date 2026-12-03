@@ -132,7 +132,8 @@ function ponerPendientesAlFinal(filas, pendientes) {
 
 // Devuelve el id del mensaje guardado.
 async function addMessage(clienteId, userId, role, content, platform, meta = {}) {
-  const { inputTokens = null, outputTokens = null, esError = false, modelo = null, enviadoPor = null } = meta;
+  // sinAviso: envíos masivos (campañas): el Portal refresca una vez por lote, no por mensaje.
+  const { inputTokens = null, outputTokens = null, esError = false, modelo = null, enviadoPor = null, sinAviso = false } = meta;
   const result = await ejecutar('dbo.usp_Bot_MensajeInsertar', {
     clienteId: [sql.Int, clienteId],
     userId: [sql.NVarChar(100), userId],
@@ -145,7 +146,7 @@ async function addMessage(clienteId, userId, role, content, platform, meta = {})
     modelo: [sql.NVarChar(50), modelo],
     enviadoPor: [sql.NVarChar(255), enviadoPor],
   });
-  portalAviso.avisar(clienteId, 'mensaje', userId);
+  if (!sinAviso) portalAviso.avisar(clienteId, 'mensaje', userId);
   return result.recordset[0]?.id ?? null;
 }
 
