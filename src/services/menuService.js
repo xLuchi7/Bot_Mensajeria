@@ -2,20 +2,24 @@ const { ejecutar, sql } = require('./db');
 const logs = require('./logService');
 
 // Menú de bienvenida (Clientes.menuBienvenida, JSON que arma el sistema del Cliente; hoy AguirreSRL > Configuración WhatsApp).
-// Con un mensaje que es solo un saludo ("hola", "buenas tardes", "una consulta"), o cuando escribe MENU, el bot
-// manda una lista nativa de WhatsApp (interactive list, hasta 10 opciones) en vez de pasar por Claude. Al tocar una opción:
+// Cuándo va (cuandoMenu): escribe MENU, o un mensaje que es solo un saludo (aunque la charla siga, salvo que lo último del bot
+// ya haya sido el menú), o el primer mensaje de una conversación nueva aunque sea una pregunta: ahí sale el menú y después
+// Claude contesta la pregunta. No va si arranca queriendo comprar ("quiero un pasaje para el 22"): sigue Claude directo.
+// Cómo sale (armarMenu): botones de WhatsApp visibles sin tocar nada (las 2 primeras opciones + el botón `boton`, que manda
+// la lista completa); con 3 opciones o menos, todas como botones. Al tocar una opción:
 //   compra     → botón de compra online (perfil pasajes, /linkCompra)        sin compra online → sigue Claude
 //   mi_pasaje  → sus pasajes con el botón de Mi pasaje (perfil pasajes)       sin pasajes al número → sigue Claude
 //   humano     → revisión humana (tipo: pide_persona | reclamo | accion_equipo) con `respuesta` como mensaje al cliente
-//   texto      → `respuesta` fija, sin Claude (ej. "Contame tu consulta")
+//   texto      → `respuesta` fija, sin Claude
+//   escribir   → no se responde nada: el cliente escribe su consulta y la contesta Claude
 //   bot        → sigue Claude como siempre (el título de la opción queda como mensaje del cliente)
-// Cualquier otro mensaje (una pregunta concreta) lo contesta Claude: el menú nunca frena una venta por chat.
 // JSON: { activo, texto, boton, pie, opciones: [{ id, titulo, descripcion, accion, respuesta, tipo }] }. `{saludo}` en el
 // texto = "buen día" / "buenas tardes" / "buenas noches" (hora Argentina).
 
 const CACHE_MS = 30 * 1000;
 const PREFIJO_ID = 'menu_';
-const ACCIONES = new Set(['compra', 'mi_pasaje', 'humano', 'texto', 'bot']);
+const ID_LISTA = 'menulista'; // botón que manda la lista completa (no empieza con PREFIJO_ID: no choca con una opción)
+const ACCIONES = new Set(['compra', 'mi_pasaje', 'humano', 'texto', 'escribir', 'bot']);
 const TIPOS_HUMANO = new Set(['pide_persona', 'reclamo', 'accion_equipo']);
 
 const corto = (v, max) => String(v ?? '').trim().slice(0, max);
@@ -111,18 +115,30 @@ function saludoDelMomento() {
 
 const NOTA_MENU = '(Se envió el menú de opciones:';
 
-// Va el menú: lo pidió (MENU) o el mensaje es solo un saludo, aunque la charla siga en curso (un "hola" suelto es
-// empezar de nuevo). Si lo último que mandó el bot ya fue el menú, el saludo lo contesta Claude (no se repite).
-// ultimoDelBot: texto del último turno del bot en el historial ('' si no hay).
-async function menuSiCorresponde(clienteId, texto, ultimoDelBot) {
-  const yaFueMenu = String(ultimoDelBot || '').split('\n').pop().startsWith(NOTA_MENU);
-  if (!pideMenu(texto) && !(esSaludo(texto) && !yaFueMenu)) return null;
-  return getMenu(clienteId);
+// Arranca queriendo comprar: no se le frena la venta con el menú (Claude le manda el link o busca el viaje).
+// "mi pasaje", devolución, cambio o reclamo no cuentan (esos los ordena el menú).
+function quiereComprar(texto) {
+  const t = normalizar(texto);
+  if (/\bmis? pasajes?\b|devol|cancel|reclam|cambi/.test(t)) return false;
+  return /\b(compr\w*|boletos?|reserv\w*|viajar|disponibilidad|pasajes?|lugar(es)?|asientos?)\b/.test(t);
 }
 
-// Mensaje interactive list de WhatsApp + la nota que queda en el historial (Claude sabe que ya lo mandó).
-function armarLista(menu) {
-  const cuerpo = menu.texto.split('{saludo}').join(saludoDelMomento());
+// 'solo' = va el menú en vez de Claude; 'antes' = va el menú y después contesta Claude; null = sin menú.
+// conversacionNueva: primer mensaje del chat o pasaron horasConversacionNueva desde lo último que se habló.
+// ultimoDelBot: texto del último turno del bot en el historial ('' si no hay).
+function cuandoMenu(texto, { conversacionNueva, ultimoDelBot }) {
+  if (pideMenu(texto)) return 'solo';
+  if (esSaludo(texto)) return String(ultimoDelBot || '').split('\n').pop().startsWith(NOTA_MENU) ? null : 'solo';
+  if (conversacionNueva && !quiereComprar(texto)) return 'antes';
+  return null;
+}
+
+// Título de botón (WhatsApp: hasta 20): si no entra, sin el emoji del principio.
+function tituloBoton(titulo) {
+  return (titulo.length > 20 ? titulo.replace(/^[^\p{L}\p{N}]+/u, '') : titulo).slice(0, 20);
+}
+
+function listaDe(menu, cuerpo) {
   const interactive = {
     type: 'list',
     body: { text: cuerpo },
@@ -135,18 +151,44 @@ function armarLista(menu) {
     },
   };
   if (menu.pie) interactive.footer = { text: menu.pie };
-  const nota = `${cuerpo}\n${NOTA_MENU} ${menu.opciones.map(o => o.titulo).join(', ')})`;
-  // Si Meta rechaza la lista, sale como texto con las opciones (el cliente igual puede escribir lo que necesita).
-  const textoPlano = `${cuerpo}\n\n${menu.opciones.map(o => `• ${o.titulo}`).join('\n')}`;
-  return { cuerpo, interactive, nota, textoPlano };
+  return interactive;
 }
 
-// Opción tocada (id del list_reply). null = no es del menú o ya no existe (cambiaron el menú): sigue Claude.
+// Menú de bienvenida: botones a la vista (interactive) + la lista completa por si Meta rechaza los botones (lista) + texto
+// plano si rechaza todo + la nota que queda en el historial (Claude sabe que ya lo mandó).
+function armarMenu(menu) {
+  const cuerpo = menu.texto.split('{saludo}').join(saludoDelMomento());
+  const botones = menu.opciones.length <= 3
+    ? menu.opciones.map(o => ({ id: PREFIJO_ID + o.id, title: tituloBoton(o.titulo) }))
+    : [...menu.opciones.slice(0, 2).map(o => ({ id: PREFIJO_ID + o.id, title: tituloBoton(o.titulo) })), { id: ID_LISTA, title: menu.boton }];
+  const interactive = {
+    type: 'button',
+    body: { text: cuerpo },
+    action: { buttons: botones.map(b => ({ type: 'reply', reply: b })) },
+  };
+  if (menu.pie) interactive.footer = { text: menu.pie };
+  const nota = `${cuerpo}\n${NOTA_MENU} ${menu.opciones.map(o => o.titulo).join(', ')})`;
+  const textoPlano = `${cuerpo}\n\n${menu.opciones.map(o => `• ${o.titulo}`).join('\n')}`;
+  return { cuerpo, interactive, lista: listaDe(menu, cuerpo), nota, textoPlano };
+}
+
+// Tocó el botón de la lista completa: la lista sola (se abre con un toque).
+function armarListaCompleta(menu) {
+  const cuerpo = 'Estas son todas las opciones 👇';
+  const lista = listaDe(menu, cuerpo);
+  const textoPlano = `${cuerpo}\n\n${menu.opciones.map(o => `• ${o.titulo}`).join('\n')}`;
+  return { cuerpo, interactive: lista, lista, nota: `${cuerpo}\n${NOTA_MENU} ${menu.opciones.map(o => o.titulo).join(', ')})`, textoPlano };
+}
+
+// Opción tocada (id del button_reply / list_reply). null = no es del menú o ya no existe (cambiaron el menú): sigue Claude.
+// El botón de la lista completa vuelve como { accion: 'lista', menu }.
 async function opcionElegida(clienteId, opcionId) {
   const id = String(opcionId || '');
-  if (!id.startsWith(PREFIJO_ID)) return null;
+  if (id !== ID_LISTA && !id.startsWith(PREFIJO_ID)) return null;
   const menu = await getMenu(clienteId);
-  return menu?.opciones.find(o => o.id === id.slice(PREFIJO_ID.length)) || null;
+  if (!menu) return null;
+  if (id === ID_LISTA) return { id, titulo: menu.boton, accion: 'lista', menu };
+  return menu.opciones.find(o => o.id === id.slice(PREFIJO_ID.length)) || null;
 }
 
-module.exports = { menuSiCorresponde, armarLista, opcionElegida, esSaludo, pideMenu, validar };
+module.exports = { cuandoMenu, getMenu, armarMenu, armarListaCompleta, opcionElegida, esSaludo, pideMenu, quiereComprar, validar };

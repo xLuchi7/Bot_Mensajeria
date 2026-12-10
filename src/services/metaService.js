@@ -230,9 +230,10 @@ async function sendWhatsAppCtaUrl(phoneNumberId, to, { url, encabezado, cuerpo, 
   await postWhatsApp(phoneNumberId, to, 'interactive', { interactive }, { url, texto: cuerpo });
 }
 
-// Menú de bienvenida (menuService.armarLista): mensaje interactive list, el cliente toca el botón y elige una opción.
+// Menú de bienvenida (menuService.armarMenu): interactive button (botones a la vista) o list (se abre con un toque).
 async function sendWhatsAppList(phoneNumberId, to, interactive) {
-  await postWhatsApp(phoneNumberId, to, 'interactive', { interactive }, { texto: interactive.body?.text, opciones: interactive.action?.sections?.[0]?.rows?.length ?? 0 });
+  const opciones = interactive.action?.buttons?.length ?? interactive.action?.sections?.[0]?.rows?.length ?? 0;
+  await postWhatsApp(phoneNumberId, to, 'interactive', { interactive }, { texto: interactive.body?.text, tipo: interactive.type, opciones });
 }
 
 // Formulario de WhatsApp (Flow publicado): mensaje con un botón que lo abre.

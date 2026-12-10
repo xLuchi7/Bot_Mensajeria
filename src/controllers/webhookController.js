@@ -380,6 +380,19 @@ function responderPendientes(clienteId, phoneNumberId, userId, items) {
   }
 }
 
+// Menú de bienvenida (menuService.armarMenu): botones; si Meta los rechaza, la lista; si tampoco, texto con las opciones.
+async function enviarMenu(phoneNumberId, userId, armado) {
+  for (const interactive of [armado.interactive, armado.lista]) {
+    try {
+      await meta.sendWhatsAppList(phoneNumberId, userId, interactive);
+      return;
+    } catch (err) {
+      console.error(`[menu] Meta rechazó el menú (${interactive.type}) para ${userId}:`, err.message);
+    }
+  }
+  await meta.sendWhatsAppMessage(phoneNumberId, userId, armado.textoPlano);
+}
+
 // Responde de una vez a los mensajes juntados de un chat.
 async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido) {
   // Pudieron apagar el bot (o atender el chat a mano) mientras se juntaban.
@@ -398,8 +411,10 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   if (ultimo) await meta.sendTypingIndicator(phoneNumberId, ultimo.waMessageId);
   // Una opción del menú se resuelve sola si es lo único que llegó (con más mensajes juntos responde Claude).
   const opcionId = lote.length === 1 ? lote[0].opcionId : null;
-  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, reactivado, opcionId, pendientes: lote.map(m => ({ id: m.id, texto: m.texto })) });
+  const salida = {};
+  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, reactivado, opcionId, salida, pendientes: lote.map(m => ({ id: m.id, texto: m.texto })) });
   if (respuesta === null) return;
+  if (salida.menuAntes) await enviarMenu(phoneNumberId, userId, salida.menuAntes);
   // Derivación de una venta (pasajes): el mensaje es siempre el mismo y sale al instante; se
   // espera un poco con el "escribiendo..." prendido para que no parezca automático.
   if (respuesta.derivacion) await new Promise(r => setTimeout(r, ESPERA_DERIVACION_MS));
@@ -412,13 +427,8 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   if (respuesta.boton) {
     await meta.sendWhatsAppCtaUrl(phoneNumberId, userId, respuesta.boton);
   }
-  else if (respuesta.lista) {
-    try {
-      await meta.sendWhatsAppList(phoneNumberId, userId, respuesta.lista);
-    } catch (err) {
-      console.error(`[menu] Meta rechazó la lista para ${userId}, sale como texto:`, err.message);
-      await meta.sendWhatsAppMessage(phoneNumberId, userId, respuesta.textoPlano);
-    }
+  else if (respuesta.menu) {
+    await enviarMenu(phoneNumberId, userId, respuesta.menu);
   }
   else {
     await meta.sendWhatsAppMessage(phoneNumberId, userId, respuesta.text);
@@ -513,6 +523,19 @@ async function derivarVenta(clienteId, userId, derivacion) {
 async function responderOpcionMenu(clienteId, platform, userId, negocio, opcion, text) {
   logs.info('menu_opcion', { detalle: { id: opcion.id, accion: opcion.accion } });
 
+  // Botón de la lista completa: la lista, que se abre con un toque.
+  if (opcion.accion === 'lista') {
+    const armado = menus.armarListaCompleta(opcion.menu);
+    await conversation.addMessage(clienteId, userId, 'assistant', armado.nota, platform);
+    return { text: armado.cuerpo, fotos: [], revisionHumana: null, menu: armado };
+  }
+
+  // Deja escribir: no se le responde nada (lo que escriba después lo contesta Claude). Queda una nota para Claude y el portal.
+  if (opcion.accion === 'escribir') {
+    await conversation.addMessage(clienteId, userId, 'assistant', `(Eligió «${opcion.titulo}» en el menú: se espera que escriba su consulta)`, platform);
+    return { text: '', fotos: [], revisionHumana: null };
+  }
+
   if (opcion.accion === 'humano') {
     const datos = { tipo: opcion.tipo, motivo: `Eligió «${opcion.titulo}» en el menú` };
     const mensaje = opcion.respuesta || revision.MENSAJE_ESPERA;
@@ -551,7 +574,8 @@ function reclamoAutoPermitido(clienteId, userId) {
 // Devuelve { text, fotos, revisionHumana } a enviar, o null si el bot se apagó mientras se generaba.
 // El mensaje del cliente ya está guardado (procesarMensajeWhatsApp). `text` son
 // los mensajes juntados, para las detecciones; Claude los ve en el historial.
-async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false, reactivado = false, pendientes = [], opcionId = null } = {}) {
+// salida.menuAntes: el menú de bienvenida que hay que mandar antes de la respuesta de Claude (cuandoMenu 'antes').
+async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false, reactivado = false, pendientes = [], opcionId = null, salida = null } = {}) {
   const negocio = await cliente.getNegocio(clienteId);
   const esPasajes = negocio.tipoNegocio === 'pasajes';
 
@@ -575,17 +599,25 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
   }
 
   try {
-    const historial = await conversation.getHistory(clienteId, userId, { pendientes });
-    // Solo un saludo, o escribió MENU: sale el menú de bienvenida en vez de Claude (no si lo último del bot ya fue el menú).
+    let historial = await conversation.getHistory(clienteId, userId, { pendientes });
+    // Menú de bienvenida (menuService.cuandoMenu): 'solo' = en vez de Claude; 'antes' = conversación nueva con una pregunta:
+    // sale el menú y Claude contesta después (con la nota del menú en el historial, no vuelve a saludar).
     if (!opcion) {
+      const horas = historial.horasDesdeAnterior;
+      const conversacionNueva = horas === null || (typeof horas === 'number' && horas >= config.conversation.horasConversacionNueva);
       const ultimoDelBot = [...historial].reverse().find(t => t.role === 'assistant')?.content || '';
-      const menu = await menus.menuSiCorresponde(clienteId, text, ultimoDelBot);
+      const cuando = menus.cuandoMenu(text, { conversacionNueva, ultimoDelBot });
+      const menu = cuando ? await menus.getMenu(clienteId) : null;
       if (menu) {
-        marcarLeido?.();
-        const lista = menus.armarLista(menu);
-        await conversation.addMessage(clienteId, userId, 'assistant', lista.nota, platform);
-        logs.info('menu_enviado', { detalle: { opciones: menu.opciones.length } });
-        return { text: lista.cuerpo, fotos: [], revisionHumana: null, lista: lista.interactive, textoPlano: lista.textoPlano };
+        const armado = menus.armarMenu(menu);
+        await conversation.addMessage(clienteId, userId, 'assistant', armado.nota, platform);
+        logs.info('menu_enviado', { detalle: { opciones: menu.opciones.length, cuando } });
+        if (cuando === 'solo') {
+          marcarLeido?.();
+          return { text: armado.cuerpo, fotos: [], revisionHumana: null, menu: armado };
+        }
+        if (salida) salida.menuAntes = armado;
+        historial = await conversation.getHistory(clienteId, userId, { pendientes });
       }
     }
 
