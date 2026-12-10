@@ -2,7 +2,7 @@ const { ejecutar, sql } = require('./db');
 const logs = require('./logService');
 
 // Menú de bienvenida (Clientes.menuBienvenida, JSON que arma el sistema del Cliente; hoy AguirreSRL > Configuración WhatsApp).
-// Al empezar una conversación con solo un saludo ("hola", "buenas tardes", "una consulta"), o cuando escribe MENU, el bot
+// Con un mensaje que es solo un saludo ("hola", "buenas tardes", "una consulta"), o cuando escribe MENU, el bot
 // manda una lista nativa de WhatsApp (interactive list, hasta 10 opciones) en vez de pasar por Claude. Al tocar una opción:
 //   compra     → botón de compra online (perfil pasajes, /linkCompra)        sin compra online → sigue Claude
 //   mi_pasaje  → sus pasajes con el botón de Mi pasaje (perfil pasajes)       sin pasajes al número → sigue Claude
@@ -109,10 +109,14 @@ function saludoDelMomento() {
   return hora >= 5 && hora < 12 ? 'buen día' : hora >= 12 && hora < 20 ? 'buenas tardes' : 'buenas noches';
 }
 
-// Va el menú: lo pidió (MENU) o la conversación es nueva y el mensaje es solo un saludo.
-// conversacionNueva: true si es el primer mensaje del chat o pasaron horasConversacionNueva desde lo último que se habló.
-async function menuSiCorresponde(clienteId, texto, conversacionNueva) {
-  if (!pideMenu(texto) && !(conversacionNueva && esSaludo(texto))) return null;
+const NOTA_MENU = '(Se envió el menú de opciones:';
+
+// Va el menú: lo pidió (MENU) o el mensaje es solo un saludo, aunque la charla siga en curso (un "hola" suelto es
+// empezar de nuevo). Si lo último que mandó el bot ya fue el menú, el saludo lo contesta Claude (no se repite).
+// ultimoDelBot: texto del último turno del bot en el historial ('' si no hay).
+async function menuSiCorresponde(clienteId, texto, ultimoDelBot) {
+  const yaFueMenu = String(ultimoDelBot || '').split('\n').pop().startsWith(NOTA_MENU);
+  if (!pideMenu(texto) && !(esSaludo(texto) && !yaFueMenu)) return null;
   return getMenu(clienteId);
 }
 
@@ -131,7 +135,7 @@ function armarLista(menu) {
     },
   };
   if (menu.pie) interactive.footer = { text: menu.pie };
-  const nota = `${cuerpo}\n(Se envió el menú de opciones: ${menu.opciones.map(o => o.titulo).join(', ')})`;
+  const nota = `${cuerpo}\n${NOTA_MENU} ${menu.opciones.map(o => o.titulo).join(', ')})`;
   // Si Meta rechaza la lista, sale como texto con las opciones (el cliente igual puede escribir lo que necesita).
   const textoPlano = `${cuerpo}\n\n${menu.opciones.map(o => `• ${o.titulo}`).join('\n')}`;
   return { cuerpo, interactive, nota, textoPlano };

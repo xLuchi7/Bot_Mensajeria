@@ -576,11 +576,10 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
 
   try {
     const historial = await conversation.getHistory(clienteId, userId, { pendientes });
-    // Conversación nueva con solo un saludo, o escribió MENU: sale el menú de bienvenida en vez de Claude.
+    // Solo un saludo, o escribió MENU: sale el menú de bienvenida en vez de Claude (no si lo último del bot ya fue el menú).
     if (!opcion) {
-      const horas = historial.horasDesdeAnterior;
-      const conversacionNueva = horas === null || (typeof horas === 'number' && horas >= config.conversation.horasConversacionNueva);
-      const menu = await menus.menuSiCorresponde(clienteId, text, conversacionNueva);
+      const ultimoDelBot = [...historial].reverse().find(t => t.role === 'assistant')?.content || '';
+      const menu = await menus.menuSiCorresponde(clienteId, text, ultimoDelBot);
       if (menu) {
         marcarLeido?.();
         const lista = menus.armarLista(menu);
