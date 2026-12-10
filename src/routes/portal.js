@@ -93,6 +93,70 @@ router.post('/enviar', async (req, res) => {
   }
 });
 
+// Archivos que se pueden mandar, por tipo (límites de la Cloud API; documentos hasta 16 MB por el tamaño del pedido).
+const MB = 1024 * 1024;
+const ADJUNTOS = {
+  imagen: { whatsapp: 'image', max: 5 * MB, mimes: ['image/jpeg', 'image/png'] },
+  video: { whatsapp: 'video', max: 16 * MB, mimes: ['video/mp4', 'video/3gpp'] },
+  audio: { whatsapp: 'audio', max: 16 * MB, mimes: ['audio/ogg', 'audio/mpeg', 'audio/mp4', 'audio/aac', 'audio/amr'] },
+  documento: { whatsapp: 'document', max: 16 * MB, mimes: null },
+  sticker: { whatsapp: 'sticker', max: 500 * 1024, mimes: ['image/webp'] },
+};
+
+// POST /portal/adjunto { clienteId, userId, tipo, mime, nombre, datos (base64), texto (epígrafe), notaVoz, enviadoPor }
+// Como /enviar pero con un archivo: lo sube a WhatsApp, lo manda y lo guarda en
+// MensajeAdjuntos (el Portal y AguirreSRL lo muestran en el chat).
+router.post('/adjunto', async (req, res) => {
+  if (!config.adjuntos.activos) return res.status(503).json({ ok: false, error: 'adjuntos_proximamente' });
+  const b = req.body || {};
+  const clienteId = parseInt(b.clienteId, 10);
+  const userId = typeof b.userId === 'string' ? b.userId : '';
+  const tipo = typeof b.tipo === 'string' ? b.tipo : '';
+  const regla = ADJUNTOS[tipo];
+  const mime = typeof b.mime === 'string' ? b.mime.split(';')[0].trim().toLowerCase() : '';
+  const nombre = typeof b.nombre === 'string' ? b.nombre.replace(/[\\/\r\n]/g, '_').trim().slice(0, 200) : '';
+  const caption = typeof b.texto === 'string' ? b.texto.trim() : '';
+  const enviadoPor = typeof b.enviadoPor === 'string' ? b.enviadoPor.slice(0, 255) : null;
+  const buffer = typeof b.datos === 'string' ? Buffer.from(b.datos, 'base64') : null;
+
+  if (!clienteId || !userId || !regla || !mime || !buffer?.length || caption.length > 1024) {
+    return res.status(400).json({ ok: false, error: 'datos_invalidos' });
+  }
+  if (regla.mimes && !regla.mimes.includes(mime)) return res.status(400).json({ ok: false, error: 'formato_invalido' });
+  if (buffer.length > regla.max) return res.status(413).json({ ok: false, error: 'archivo_grande' });
+
+  try {
+    const datos = await cliente.getDatosEnvio(clienteId);
+    if (!datos || !datos.activo) return res.status(404).json({ ok: false, error: 'cliente_inexistente' });
+    if (!datos.whatsappPhoneNumberId) return res.status(409).json({ ok: false, error: 'sin_numero' });
+
+    const minutos = await cliente.minutosDesdeCliente(clienteId, userId);
+    if (minutos == null) return res.status(404).json({ ok: false, error: 'chat_inexistente' });
+    if (minutos >= VENTANA_HORAS * 60) return res.status(409).json({ ok: false, error: 'fuera_de_ventana' });
+
+    let waMediaId;
+    let waMessageId;
+    try {
+      waMediaId = await meta.subirMedia(datos.whatsappPhoneNumberId, buffer, mime, nombre || `archivo.${mime.split('/')[1] || 'bin'}`);
+      waMessageId = await meta.sendWhatsAppMedia(datos.whatsappPhoneNumberId, userId, regla.whatsapp, waMediaId, { caption, filename: nombre });
+    } catch (err) {
+      const codigo = err.response?.data?.error?.code;
+      if (codigo === 131047) return res.status(409).json({ ok: false, error: 'fuera_de_ventana' });
+      return res.status(502).json({ ok: false, error: 'whatsapp_error', detalle: err.response?.data?.error?.message || err.message });
+    }
+
+    await conversation.addAdjunto(clienteId, userId, 'assistant', 'whatsapp',
+      { tipo, mime, nombre: nombre || null, caption, notaVoz: Boolean(b.notaVoz) && tipo === 'audio', waMediaId, buffer },
+      { enviadoPor });
+    console.log(`[portal] ${tipo} enviado a ${userId} (cliente ${clienteId}) por ${enviadoPor || 'desconocido'}`);
+    logs.info('adjunto_manual_enviado', { clienteId, userId, usuario: enviadoPor, detalle: { tipo, mime, tamanio: buffer.length, nombre: nombre || null, caption: caption || null } });
+    res.json({ ok: true, waMessageId });
+  } catch (err) {
+    console.error('[portal] Error enviando adjunto:', err.message);
+    res.status(500).json({ ok: false, error: 'error_interno' });
+  }
+});
+
 // POST /portal/formulario { clienteId, userId, flowId, nombre, mensaje, boton, enviadoPor }
 // Formulario de WhatsApp (Flow publicado del Cliente) con un botón que lo abre.
 // Como un mensaje escrito a mano: solo a chats que existen y dentro de las 24 h.

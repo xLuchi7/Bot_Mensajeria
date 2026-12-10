@@ -13,6 +13,8 @@ const portalAviso = require('../services/portalAvisoService');
 const horario = require('../services/horarioService');
 const formularios = require('../services/formularioService');
 const campanias = require('../services/campaniaService');
+const menus = require('../services/menuService');
+const pasajes = require('../services/pasajesService');
 
 // Lo que va a Claude por mensaje: un texto gigante gasta tokens sin sumar nada.
 const MAX_TEXTO_CLAUDE = 2000;
@@ -175,6 +177,10 @@ async function procesarEcos({ metadata, message_echoes: ecos = [] }) {
       logs.info('mensaje_desde_celular', { detalle: { waMessageId: eco.id, tipo: eco.type, texto, timestamp: eco.timestamp } });
       if (texto) {
         await conversation.addMessage(clienteId, userId, 'assistant', texto, 'whatsapp', { enviadoPor: ENVIADO_DESDE_CELULAR });
+      } else if (config.adjuntos.activos && MEDIA_ENTRANTE[eco.type]) {
+        await guardarMedia(clienteId, metadata?.phone_number_id, userId, eco, 'assistant', ENVIADO_DESDE_CELULAR);
+      } else if (textoSinArchivo(eco)) {
+        await conversation.addMessage(clienteId, userId, 'assistant', textoSinArchivo(eco), 'whatsapp', { enviadoPor: ENVIADO_DESDE_CELULAR });
       }
       await revision.atender(clienteId, userId, ENVIADO_DESDE_CELULAR);
     });
@@ -220,11 +226,63 @@ function entradaDe(msg) {
   if (msg.type === 'button') return msg.button?.text ? { texto: msg.button.text } : null;
   if (msg.type === 'interactive') {
     const i = msg.interactive || {};
-    if (i.type === 'button_reply' && i.button_reply?.title) return { texto: i.button_reply.title };
-    if (i.type === 'list_reply' && i.list_reply?.title) return { texto: i.list_reply.title };
+    // opcionId: id de la opción (menú de bienvenida, menuService); el título queda como lo que escribió.
+    if (i.type === 'button_reply' && i.button_reply?.title) return { texto: i.button_reply.title, opcionId: i.button_reply.id || null };
+    if (i.type === 'list_reply' && i.list_reply?.title) return { texto: i.list_reply.title, opcionId: i.list_reply.id || null };
     if (i.type === 'nfm_reply' && i.nfm_reply) return { formulario: i.nfm_reply };
   }
   return null;
+}
+
+// ── Fotos, audios, videos, documentos, stickers, ubicaciones y contactos ────
+// Se guardan en el chat (el Portal y AguirreSRL los muestran como en WhatsApp),
+// pero el bot no los contesta (no los puede leer): igual que antes, los atiende una persona.
+const MEDIA_ENTRANTE = { image: 'imagen', video: 'video', audio: 'audio', document: 'documento', sticker: 'sticker' };
+const MAX_MEDIA_GUARDADO = 16 * 1024 * 1024; // más grande: queda el mensaje sin el archivo
+
+function textoSinArchivo(msg) {
+  if (msg.type === 'location' && msg.location) {
+    const l = msg.location;
+    const lugar = [l.name, l.address].filter(Boolean).join(' - ');
+    return `[Ubicación] ${lugar ? `${lugar} ` : ''}https://maps.google.com/?q=${l.latitude},${l.longitude}`;
+  }
+  if (msg.type === 'contacts' && Array.isArray(msg.contacts)) {
+    const lista = msg.contacts.map(c => [c.name?.formatted_name, c.phones?.[0]?.phone].filter(Boolean).join(' ')).filter(Boolean);
+    return lista.length ? `[Contacto] ${lista.join(', ')}` : null;
+  }
+  return null;
+}
+
+// Guarda un archivo de WhatsApp (de la persona, o un eco del celular del negocio).
+async function guardarMedia(clienteId, phoneNumberId, userId, msg, role, enviadoPor = null) {
+  const m = msg[msg.type] || {};
+  const tipo = MEDIA_ENTRANTE[msg.type];
+  let bajado = { buffer: null, mime: m.mime_type, tamanio: null };
+  if (m.id) {
+    try {
+      bajado = await meta.descargarMedia(phoneNumberId, m.id, MAX_MEDIA_GUARDADO);
+    } catch (err) {
+      logs.warn('media_no_descargada', { detalle: { waMessageId: msg.id, mediaId: m.id, mensaje: err.response?.data?.error?.message || err.message } });
+    }
+  }
+  const mime = String(m.mime_type || bajado.mime || 'application/octet-stream').split(';')[0].trim();
+  await conversation.addAdjunto(clienteId, userId, role, 'whatsapp', {
+    tipo, mime, nombre: m.filename || null, caption: m.caption || null,
+    notaVoz: tipo === 'audio' && Boolean(m.voice), waMediaId: m.id || null, buffer: bajado.buffer, tamanio: bajado.tamanio,
+  }, { enviadoPor });
+}
+
+async function guardarSinResponder(clienteId, phoneNumberId, msg, nombrePerfil) {
+  const userId = msg.from;
+  if (await dedupe.yaFueProcesado(msg.id)) return;
+  logs.info('mensaje_recibido', { detalle: { waMessageId: msg.id, tipo: msg.type, nombrePerfil, timestamp: msg.timestamp, phoneNumberId, sinRespuesta: true } });
+  await cliente.botPuedeResponder(clienteId, userId); // crea su fila en Chats si es la primera vez
+  if (nombrePerfil) {
+    await cliente.guardarNombrePerfil(clienteId, userId, nombrePerfil).catch(err =>
+      console.error('[whatsapp] No se pudo guardar el nombre de perfil:', err.message));
+  }
+  if (MEDIA_ENTRANTE[msg.type]) await guardarMedia(clienteId, phoneNumberId, userId, msg, 'user');
+  else await conversation.addMessage(clienteId, userId, 'user', textoSinArchivo(msg), 'whatsapp');
 }
 
 async function procesarMensajeWhatsApp(clienteId, phoneNumberId, msg, contacts) {
@@ -232,6 +290,10 @@ async function procesarMensajeWhatsApp(clienteId, phoneNumberId, msg, contacts) 
   const nombrePerfil = contacts.find(c => c.wa_id === userId)?.profile?.name;
 
   const entrada = entradaDe(msg);
+  if (!entrada && ((config.adjuntos.activos && MEDIA_ENTRANTE[msg.type]) || textoSinArchivo(msg))) {
+    console.log(`[whatsapp] ${msg.type} de ${userId}: se guarda sin respuesta del bot`);
+    return guardarSinResponder(clienteId, phoneNumberId, msg, nombrePerfil);
+  }
   if (!entrada) {
     console.log(`[whatsapp] Ignored non-text message type: ${msg.type}`);
     logs.info('mensaje_no_texto', { detalle: { waMessageId: msg.id, tipo: msg.type, nombrePerfil, contenido: msg[msg.type] ?? null } });
@@ -304,7 +366,7 @@ async function procesarMensajeWhatsApp(clienteId, phoneNumberId, msg, contacts) 
   }
 
   // Se responde después de una pausa corta, juntando los mensajes seguidos (ver colaChatService).
-  cola.agendar(clave, { id: mensajeId, texto: text, waMessageId: msg.id }, (lote, marcarLeido) =>
+  cola.agendar(clave, { id: mensajeId, texto: text, waMessageId: msg.id, opcionId: entrada.opcionId || null }, (lote, marcarLeido) =>
     logs.conContexto({ clienteId, userId }, () => responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido)));
 }
 
@@ -334,7 +396,9 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   const inicio = Date.now();
   // Los pendientes de la noche o de cuando el bot estaba apagado no tienen el id de WhatsApp (no se guarda en Mensajes).
   if (ultimo) await meta.sendTypingIndicator(phoneNumberId, ultimo.waMessageId);
-  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, reactivado, pendientes: lote.map(m => ({ id: m.id, texto: m.texto })) });
+  // Una opción del menú se resuelve sola si es lo único que llegó (con más mensajes juntos responde Claude).
+  const opcionId = lote.length === 1 ? lote[0].opcionId : null;
+  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, reactivado, opcionId, pendientes: lote.map(m => ({ id: m.id, texto: m.texto })) });
   if (respuesta === null) return;
   // Derivación de una venta (pasajes): el mensaje es siempre el mismo y sale al instante; se
   // espera un poco con el "escribiendo..." prendido para que no parezca automático.
@@ -347,6 +411,14 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   await enviarFotos(phoneNumberId, userId, respuesta.fotos);
   if (respuesta.boton) {
     await meta.sendWhatsAppCtaUrl(phoneNumberId, userId, respuesta.boton);
+  }
+  else if (respuesta.lista) {
+    try {
+      await meta.sendWhatsAppList(phoneNumberId, userId, respuesta.lista);
+    } catch (err) {
+      console.error(`[menu] Meta rechazó la lista para ${userId}, sale como texto:`, err.message);
+      await meta.sendWhatsAppMessage(phoneNumberId, userId, respuesta.textoPlano);
+    }
   }
   else {
     await meta.sendWhatsAppMessage(phoneNumberId, userId, respuesta.text);
@@ -437,6 +509,36 @@ async function derivarVenta(clienteId, userId, derivacion) {
   }
 }
 
+// Opción del menú de bienvenida. null = la contesta Claude (acción 'bot', o compra / mi pasaje que no salieron).
+async function responderOpcionMenu(clienteId, platform, userId, negocio, opcion, text) {
+  logs.info('menu_opcion', { detalle: { id: opcion.id, accion: opcion.accion } });
+
+  if (opcion.accion === 'humano') {
+    const datos = { tipo: opcion.tipo, motivo: `Eligió «${opcion.titulo}» en el menú` };
+    const mensaje = opcion.respuesta || revision.MENSAJE_ESPERA;
+    await revision.activar(clienteId, userId, datos, text);
+    await conversation.addMessage(clienteId, userId, 'assistant', mensaje, platform);
+    return { text: mensaje, fotos: [], revisionHumana: datos };
+  }
+
+  if (opcion.accion === 'texto' && opcion.respuesta) {
+    await conversation.addMessage(clienteId, userId, 'assistant', opcion.respuesta, platform);
+    return { text: opcion.respuesta, fotos: [], revisionHumana: null };
+  }
+
+  if ((opcion.accion === 'compra' || opcion.accion === 'mi_pasaje') && negocio.tipoNegocio === 'pasajes') {
+    const turno = {};
+    await pasajes.ejecutar(negocio, clienteId, userId, { name: opcion.accion === 'compra' ? 'enviar_link_compra' : 'ver_mis_pasajes', input: {} }, turno);
+    if (turno.boton) {
+      await conversation.addMessage(clienteId, userId, 'assistant', `${turno.boton.cuerpo}
+(Se envió el botón ${turno.boton.tipo === 'compra' ? 'para comprar el pasaje online' : 'para ver el pasaje'}: ${turno.boton.url})`, platform);
+      return { text: turno.boton.cuerpo, fotos: [], revisionHumana: null, boton: turno.boton };
+    }
+  }
+
+  return null;
+}
+
 function reclamoAutoPermitido(clienteId, userId) {
   const clave = `${clienteId}:${userId}`;
   const ultimo = ultimoReclamoAuto.get(clave) || 0;
@@ -449,11 +551,22 @@ function reclamoAutoPermitido(clienteId, userId) {
 // Devuelve { text, fotos, revisionHumana } a enviar, o null si el bot se apagó mientras se generaba.
 // El mensaje del cliente ya está guardado (procesarMensajeWhatsApp). `text` son
 // los mensajes juntados, para las detecciones; Claude los ve en el historial.
-async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false, reactivado = false, pendientes = [] } = {}) {
-  // Pide una persona o está insultando (y en pasajes, cualquier reclamo): sin pasar por
-  // Claude, se pausa el chat y se le pide que espere (ver revisionService).
+async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false, reactivado = false, pendientes = [], opcionId = null } = {}) {
   const negocio = await cliente.getNegocio(clienteId);
   const esPasajes = negocio.tipoNegocio === 'pasajes';
+
+  // Tocó una opción del menú de bienvenida: las que no necesitan a Claude se resuelven acá (ver menuService).
+  const opcion = opcionId ? await menus.opcionElegida(clienteId, opcionId) : null;
+  if (opcion) {
+    const respuestaOpcion = await responderOpcionMenu(clienteId, platform, userId, negocio, opcion, text);
+    if (respuestaOpcion) {
+      marcarLeido?.();
+      return respuestaOpcion;
+    }
+  }
+
+  // Pide una persona o está insultando (y en pasajes, cualquier reclamo): sin pasar por
+  // Claude, se pausa el chat y se le pide que espere (ver revisionService).
   const detectado = revision.detectar(text, { pasajes: esPasajes });
   if (detectado) {
     await revision.activar(clienteId, userId, detectado, text);
@@ -463,6 +576,20 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
 
   try {
     const historial = await conversation.getHistory(clienteId, userId, { pendientes });
+    // Conversación nueva con solo un saludo, o escribió MENU: sale el menú de bienvenida en vez de Claude.
+    if (!opcion) {
+      const horas = historial.horasDesdeAnterior;
+      const conversacionNueva = horas === null || (typeof horas === 'number' && horas >= config.conversation.horasConversacionNueva);
+      const menu = await menus.menuSiCorresponde(clienteId, text, conversacionNueva);
+      if (menu) {
+        marcarLeido?.();
+        const lista = menus.armarLista(menu);
+        await conversation.addMessage(clienteId, userId, 'assistant', lista.nota, platform);
+        logs.info('menu_enviado', { detalle: { opciones: menu.opciones.length } });
+        return { text: lista.cuerpo, fotos: [], revisionHumana: null, lista: lista.interactive, textoPlano: lista.textoPlano };
+      }
+    }
+
     const history = recortarHistorial(historial);
     marcarLeido?.();
     console.log(`[claude] Calling API for ${platform} user ${userId} (history: ${history.length} msgs)`);

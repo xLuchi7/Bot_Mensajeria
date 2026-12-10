@@ -59,6 +59,8 @@ app.use('/webhook', (req, res, next) => {
 app.use('/webhook', webhookRoutes);
 
 // ── DESPUÉS: express.json() para el resto de rutas ───────────────────────────
+// Archivos del chat (base64): hasta 16 MB de archivo. Va antes del global (que ya no vuelve a leer el body).
+app.use('/portal/adjunto', express.json({ limit: '24mb' }));
 app.use(express.json({ limit: '256kb' }));
 
 // Endpoints para Portal_Mensajeria (mandar mensajes escritos a mano), con token compartido.

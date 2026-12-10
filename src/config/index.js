@@ -48,6 +48,12 @@ module.exports = {
     apiToken: process.env.PORTAL_API_TOKEN,
     url: (process.env.PORTAL_URL || '').replace(/\/+$/, ''),
   },
+  // Fotos, audios, videos y documentos en los chats (entrantes y /portal/adjunto).
+  // "Próximamente": apagado hasta pasar los archivos a Azure Blob Storage y correr
+  // el SQL de MensajeAdjuntos. Apagado, los archivos entrantes se ignoran como antes.
+  adjuntos: {
+    activos: process.env.ADJUNTOS_ACTIVOS === '1',
+  },
   email: {
     gmailUser: process.env.GMAIL_USER,
     gmailAppPassword: process.env.GMAIL_APP_PASSWORD,

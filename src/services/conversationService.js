@@ -150,4 +150,39 @@ async function addMessage(clienteId, userId, role, content, platform, meta = {})
   return result.recordset[0]?.id ?? null;
 }
 
-module.exports = { getHistory, addMessage, ponerPendientesAlFinal };
+// ── Adjuntos (fotos, audios, videos, documentos, stickers) ──────────────────
+// El archivo va en MensajeAdjuntos y Mensajes.content queda con un texto que lo
+// describe ("[Foto] epígrafe"): lo lee Claude en el historial y la bandeja del Portal.
+const ETIQUETAS = { imagen: 'Foto', video: 'Video', audio: 'Audio', documento: 'Documento', sticker: 'Sticker' };
+
+function textoAdjunto({ tipo, caption, nombre, notaVoz }) {
+  let etiqueta = ETIQUETAS[tipo] || 'Archivo';
+  if (tipo === 'audio' && notaVoz) etiqueta = 'Nota de voz';
+  if (tipo === 'documento' && nombre) etiqueta += `: ${String(nombre).replace(/[[\]]/g, '')}`;
+  const texto = caption ? String(caption).trim() : '';
+  return texto ? `[${etiqueta}] ${texto}` : `[${etiqueta}]`;
+}
+
+// adjunto: { tipo, mime, nombre, caption, notaVoz, waMediaId, buffer (null = no se guardó el archivo), tamanio }
+async function addAdjunto(clienteId, userId, role, platform, adjunto, { enviadoPor = null } = {}) {
+  const { tipo, mime, nombre = null, notaVoz = false, waMediaId = null, buffer = null } = adjunto;
+  const result = await ejecutar('dbo.usp_Bot_MensajeAdjuntoInsertar', {
+    clienteId: [sql.Int, clienteId],
+    userId: [sql.NVarChar(100), userId],
+    platform: [sql.NVarChar(20), platform],
+    role: [sql.NVarChar(20), role],
+    content: [sql.NVarChar(sql.MAX), textoAdjunto(adjunto)],
+    enviadoPor: [sql.NVarChar(255), enviadoPor],
+    tipo: [sql.NVarChar(20), tipo],
+    mime: [sql.NVarChar(100), String(mime).slice(0, 100)],
+    nombre: [sql.NVarChar(255), nombre ? String(nombre).slice(0, 255) : null],
+    tamanio: [sql.Int, buffer ? buffer.length : (adjunto.tamanio ?? null)],
+    notaVoz: [sql.Bit, Boolean(notaVoz)],
+    waMediaId: [sql.NVarChar(100), waMediaId],
+    datos: [sql.VarBinary(sql.MAX), buffer],
+  });
+  portalAviso.avisar(clienteId, 'mensaje', userId);
+  return result.recordset[0]?.id ?? null;
+}
+
+module.exports = { getHistory, addMessage, addAdjunto, textoAdjunto, ponerPendientesAlFinal };
