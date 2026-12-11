@@ -49,10 +49,12 @@ module.exports = {
     url: (process.env.PORTAL_URL || '').replace(/\/+$/, ''),
   },
   // Fotos, audios, videos y documentos en los chats (entrantes y /portal/adjunto).
-  // "Próximamente": apagado hasta pasar los archivos a Azure Blob Storage y correr
-  // el SQL de MensajeAdjuntos. Apagado, los archivos entrantes se ignoran como antes.
+  // Apagado = "Próximamente" (los archivos entrantes se ignoran como antes). Los
+  // archivos van a Azure Blob Storage (contenedor privado); la base guarda la ruta.
   adjuntos: {
     activos: process.env.ADJUNTOS_ACTIVOS === '1',
+    blobConexion: process.env.AZURE_STORAGE_CONNECTION_STRING || '',
+    blobContenedor: process.env.AZURE_STORAGE_CONTENEDOR || 'adjuntos',
   },
   email: {
     gmailUser: process.env.GMAIL_USER,

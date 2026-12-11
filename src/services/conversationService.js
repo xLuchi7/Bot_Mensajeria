@@ -1,6 +1,7 @@
 const config = require('../config');
 const { ejecutar, sql } = require('./db');
 const portalAviso = require('./portalAvisoService');
+const blob = require('./blobService');
 
 // Historial para Claude: los últimos MAX_HISTORY mensajes de ese número, con la fecha y hora de cada mensaje del cliente.
 // - Claude ve TODO como contexto (también lo de antes de que reactivaran el bot en el chat, como en el Portal), pero solo
@@ -164,8 +165,17 @@ function textoAdjunto({ tipo, caption, nombre, notaVoz }) {
 }
 
 // adjunto: { tipo, mime, nombre, caption, notaVoz, waMediaId, buffer (null = no se guardó el archivo), tamanio }
+// El archivo va a Azure Blob; si falla el mensaje se guarda igual, sin archivo (blobRuta NULL).
 async function addAdjunto(clienteId, userId, role, platform, adjunto, { enviadoPor = null } = {}) {
   const { tipo, mime, nombre = null, notaVoz = false, waMediaId = null, buffer = null } = adjunto;
+  let blobRuta = null;
+  if (buffer?.length) {
+    try {
+      blobRuta = await blob.subir(clienteId, buffer, String(mime), nombre);
+    } catch (err) {
+      console.error(`[adjuntos] No se pudo subir a Azure Blob (cliente ${clienteId}):`, err.message);
+    }
+  }
   const result = await ejecutar('dbo.usp_Bot_MensajeAdjuntoInsertar', {
     clienteId: [sql.Int, clienteId],
     userId: [sql.NVarChar(100), userId],
@@ -179,7 +189,7 @@ async function addAdjunto(clienteId, userId, role, platform, adjunto, { enviadoP
     tamanio: [sql.Int, buffer ? buffer.length : (adjunto.tamanio ?? null)],
     notaVoz: [sql.Bit, Boolean(notaVoz)],
     waMediaId: [sql.NVarChar(100), waMediaId],
-    datos: [sql.VarBinary(sql.MAX), buffer],
+    blobRuta: [sql.NVarChar(400), blobRuta],
   });
   portalAviso.avisar(clienteId, 'mensaje', userId);
   return result.recordset[0]?.id ?? null;
