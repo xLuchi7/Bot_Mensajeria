@@ -4,6 +4,7 @@ const config = require('../config');
 const meta = require('../services/metaService');
 const cliente = require('../services/clienteService');
 const conversation = require('../services/conversationService');
+const stickers = require('../services/stickerService');
 const logs = require('../services/logService');
 const email = require('../services/emailService');
 
@@ -89,6 +90,38 @@ router.post('/enviar', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     console.error('[portal] Error enviando mensaje manual:', err.message);
+    res.status(500).json({ ok: false, error: 'error_interno' });
+  }
+});
+
+// POST /portal/sticker { clienteId, userId, nombre, enviadoPor }
+// Un sticker propio (assets/stickers/aguirre, stickerService) debajo de un aviso que mandó el sistema del Cliente
+// (AguirreSRL: compra pagada -> pasaje-listo, reserva o fecha confirmada -> confirmado). Como /enviar: solo chats que existen y dentro de las 24 h.
+router.post('/sticker', async (req, res) => {
+  const clienteId = parseInt(req.body?.clienteId, 10);
+  const userId = typeof req.body?.userId === 'string' ? req.body.userId : '';
+  const nombre = typeof req.body?.nombre === 'string' ? req.body.nombre : '';
+  const enviadoPor = typeof req.body?.enviadoPor === 'string' ? req.body.enviadoPor.slice(0, 255) : null;
+
+  if (!clienteId || !userId || !stickers.NOMBRES.includes(nombre)) {
+    return res.status(400).json({ ok: false, error: 'datos_invalidos' });
+  }
+
+  try {
+    const datos = await cliente.getDatosEnvio(clienteId);
+    if (!datos || !datos.activo) return res.status(404).json({ ok: false, error: 'cliente_inexistente' });
+    if (!datos.whatsappPhoneNumberId) return res.status(409).json({ ok: false, error: 'sin_numero' });
+
+    const minutos = await cliente.minutosDesdeCliente(clienteId, userId);
+    if (minutos == null) return res.status(404).json({ ok: false, error: 'chat_inexistente' });
+    if (minutos >= VENTANA_HORAS * 60) return res.status(409).json({ ok: false, error: 'fuera_de_ventana' });
+
+    if (!(await stickers.enviar(datos.whatsappPhoneNumberId, clienteId, userId, nombre, { enviadoPor }))) {
+      return res.status(502).json({ ok: false, error: 'whatsapp_error' });
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[portal] Error enviando sticker:', err.message);
     res.status(500).json({ ok: false, error: 'error_interno' });
   }
 });

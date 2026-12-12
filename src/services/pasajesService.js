@@ -215,9 +215,24 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
     }
   }
 
+  // Opción "Confirmación de fecha" del menú (no es una tool de Claude): botón a /ConfirmarFecha
+  if (block.name === 'enviar_link_confirmar_fecha') {
+    try {
+      const r = await llamarApi(negocio, '/linkConfirmarFecha', { userIdChat: userId });
+      const url = /^https:\/\//.test(String(r.url || '')) ? r.url : '';
+      if (!r.ok || !url) return 'No se pudo armar el link para confirmar la fecha.';
+      turno.boton = { url, encabezado: texto(r.encabezado, 60), cuerpo: texto(r.cuerpo, 1000) || 'Tocá el botón para confirmar la fecha de tu pasaje.', boton: texto(r.boton, 20) || 'Confirmar mi fecha', tipo: 'confirmar_fecha' };
+      return 'Botón listo.';
+    } catch (err) {
+      return errorInterno('armar el link para confirmar la fecha', err);
+    }
+  }
+
   if (block.name === 'enviar_link_compra' || block.name === 'enviar_link_mi_pasaje') {
     if (turno.boton) return 'El botón ya sale en esta respuesta: no escribas nada más.';
     const esCompra = block.name === 'enviar_link_compra';
+    // Tocó una opción de consulta del menú (Horarios y precios, Paradas...): pidió información, no comprar
+    if (esCompra && turno.opcionMenu) return 'No mandes el link: el cliente pidió información, no comprar. Contestale por chat lo que preguntó; si después quiere comprar, ahí ofrecele el botón.';
     const numeroPasaje = String(input.numeroPasaje ?? '').replace(/\D/g, '').slice(0, 10);
     if (!esCompra && !numeroPasaje) return 'Falta el número de pasaje: pedíselo al cliente (está en el ticket o en el mensaje de la compra).';
     try {

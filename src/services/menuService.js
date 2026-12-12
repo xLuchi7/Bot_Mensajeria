@@ -4,21 +4,21 @@ const logs = require('./logService');
 // Menú de bienvenida (Clientes.menuBienvenida, JSON que arma el sistema del Cliente; hoy AguirreSRL > Configuración WhatsApp).
 // Cuándo va (cuandoMenu): SIEMPRE que alguien saluda o pide el menú (aunque la charla siga y aunque ya se haya mandado), y en el primer
 // mensaje de una conversación nueva aunque sea una pregunta: ahí sale el menú y después Claude contesta la pregunta. No va si arranca queriendo comprar ("quiero un pasaje para el 22"): sigue Claude directo.
-// Cómo sale (armarMenu): UN solo mensaje con botones: las 2 primeras opciones (hoy Comprar pasaje y Estado de mi pasaje) + "Ver opciones",
-// que abre la lista con todas (con 3 opciones o menos, todas como botones). Al tocar una opción:
+// Cómo sale (armarMenu): UN solo mensaje con el botón "Ver opciones" que abre la lista con todas. Al tocar una opción:
 //   compra     → botón de compra online (perfil pasajes, /linkCompra)        sin compra online → sigue Claude
 //   mi_pasaje  → sus pasajes con el botón de Mi pasaje (perfil pasajes)       sin pasajes al número → sigue Claude
+//   confirmar_fecha → botón de /ConfirmarFecha (perfil pasajes, /linkConfirmarFecha): número de pasaje + DNI y elige el día de su fecha abierta
 //   humano     → revisión humana (tipo: pide_persona | reclamo | accion_equipo) con `respuesta` como mensaje al cliente
 //   texto      → `respuesta` fija, sin Claude
 //   escribir   → no se responde nada: el cliente escribe su consulta y la contesta Claude
-//   bot        → sigue Claude como siempre (el título de la opción queda como mensaje del cliente)
+//   bot        → sigue Claude (el título queda como mensaje del cliente; generateResponse recibe la opción y no manda el link de compra)
 // JSON: { activo, texto, boton, pie, opciones: [{ id, titulo, descripcion, accion, respuesta, tipo }] }. `{saludo}` en el
 // texto = "buen día" / "buenas tardes" / "buenas noches" (hora Argentina).
 
 const CACHE_MS = 30 * 1000;
 const PREFIJO_ID = 'menu_';
 const ID_LISTA = 'menulista'; // botón que manda la lista completa (no empieza con PREFIJO_ID: no choca con una opción)
-const ACCIONES = new Set(['compra', 'mi_pasaje', 'humano', 'texto', 'escribir', 'bot']);
+const ACCIONES = new Set(['compra', 'mi_pasaje', 'confirmar_fecha', 'humano', 'texto', 'escribir', 'bot']);
 const TIPOS_HUMANO = new Set(['pide_persona', 'reclamo', 'accion_equipo']);
 
 const corto = (v, max) => String(v ?? '').trim().slice(0, max);
@@ -177,15 +177,12 @@ function botonesDe(menu, cuerpo, opciones) {
   return interactive;
 }
 
-// Siempre botones a la vista (hasta 3 opciones todas; si no, 2 + "Ver opciones" que abre la lista). Respaldo si Meta los rechaza: la lista.
+// Un solo botón ("Ver opciones") que abre la lista con todas. Respaldo si Meta rechaza la lista: botones (2 + el de la lista completa).
 function menuDe(menu, cuerpo, opciones) {
-  const lista = listaDe(menu, cuerpo, opciones);
-  const botones = botonesDe(menu, cuerpo, opciones);
-  return { interactive: botones, respaldo: lista };
+  return { interactive: listaDe(menu, cuerpo, opciones), respaldo: botonesDe(menu, cuerpo, opciones) };
 }
 
-// Menú de bienvenida: UN solo mensaje (menuDe: hasta 3 opciones todas como botones; si no, las 2 primeras + "Ver opciones" que abre la
-// lista completa) + respaldo por si Meta lo rechaza + texto plano si rechaza todo + la nota que queda en el historial (Claude sabe que ya lo mandó).
+// Menú de bienvenida: UN solo mensaje (menuDe: el botón "Ver opciones" que abre la lista completa) + respaldo por si Meta lo rechaza + texto plano si rechaza todo + la nota que queda en el historial (Claude sabe que ya lo mandó).
 function armarMenu(menu) {
   const cuerpo = menu.texto.split('{saludo}').join(saludoDelMomento());
   const nota = `${cuerpo}\n${NOTA_MENU} ${menu.opciones.map(o => o.titulo).join(', ')})`;

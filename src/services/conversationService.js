@@ -160,6 +160,8 @@ function textoAdjunto({ tipo, caption, nombre, notaVoz }) {
   let etiqueta = ETIQUETAS[tipo] || 'Archivo';
   if (tipo === 'audio' && notaVoz) etiqueta = 'Nota de voz';
   if (tipo === 'documento' && nombre) etiqueta += `: ${String(nombre).replace(/[[\]]/g, '')}`;
+  // Sticker con su nombre: Claude ve cuáles ya salieron (reglas de stickers del perfil pasajes)
+  if (tipo === 'sticker' && nombre) etiqueta += `: ${String(nombre).replace(/\.webp$/i, '').replace(/[[\]]/g, '')}`;
   const texto = caption ? String(caption).trim() : '';
   return texto ? `[${etiqueta}] ${texto}` : `[${etiqueta}]`;
 }

@@ -414,9 +414,10 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   // Una opción del menú se resuelve sola si es lo único que llegó (con más mensajes juntos responde Claude).
   const opcionId = lote.length === 1 ? lote[0].opcionId : null;
   const salida = {};
-  // Perfil pasajes: si solo agradece, un sticker de gracias en lugar de gastar una respuesta de Claude
-  if (!opcionId && lote.length === 1 && stickers.esGracias(text) && (await cliente.getNegocio(clienteId)).tipoNegocio === 'pasajes') {
-    if (await stickers.enviar(phoneNumberId, clienteId, userId, 'gracias')) return;
+  // Perfil pasajes: si solo agradece, el sticker de "de nada" en lugar de gastar una respuesta de Claude
+  const esPasajes = (await cliente.getNegocio(clienteId)).tipoNegocio === 'pasajes';
+  if (!opcionId && lote.length === 1 && stickers.esGracias(text) && esPasajes) {
+    if (await stickers.enviar(phoneNumberId, clienteId, userId, 'de-nada')) return;
   }
   const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, reactivado, opcionId, salida, pendientes: lote.map(m => ({ id: m.id, texto: m.texto })) });
   if (respuesta === null) return;
@@ -440,6 +441,9 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   else {
     await meta.sendWhatsAppMessage(phoneNumberId, userId, respuesta.text);
   }
+  // Perfil pasajes: el sticker va DEBAJO del mensaje (reserva hecha, revision humana o el que eligio Claude; stickerService)
+  const sticker = esPasajes ? stickers.deRespuesta(respuesta) : null;
+  if (sticker) await stickers.enviar(phoneNumberId, clienteId, userId, sticker);
   console.log(`[whatsapp] Reply sent to ${userId}`);
   // Resumen de toda la respuesta: lo que costó en total está acá en el detalle (el
   // costo por llamada, en las filas 'claude_llamada').
@@ -556,12 +560,14 @@ async function responderOpcionMenu(clienteId, platform, userId, negocio, opcion,
     return { text: opcion.respuesta, fotos: [], revisionHumana: null };
   }
 
-  if ((opcion.accion === 'compra' || opcion.accion === 'mi_pasaje') && negocio.tipoNegocio === 'pasajes') {
+  const toolsOpcion = { compra: 'enviar_link_compra', mi_pasaje: 'ver_mis_pasajes', confirmar_fecha: 'enviar_link_confirmar_fecha' };
+  if (toolsOpcion[opcion.accion] && negocio.tipoNegocio === 'pasajes') {
     const turno = {};
-    await pasajes.ejecutar(negocio, clienteId, userId, { name: opcion.accion === 'compra' ? 'enviar_link_compra' : 'ver_mis_pasajes', input: {} }, turno);
+    await pasajes.ejecutar(negocio, clienteId, userId, { name: toolsOpcion[opcion.accion], input: {} }, turno);
     if (turno.boton) {
+      const para = { compra: 'para comprar el pasaje online', confirmar_fecha: 'para confirmar la fecha del pasaje' }[turno.boton.tipo] || 'para ver el pasaje';
       await conversation.addMessage(clienteId, userId, 'assistant', `${turno.boton.cuerpo}
-(Se envió el botón ${turno.boton.tipo === 'compra' ? 'para comprar el pasaje online' : 'para ver el pasaje'}: ${turno.boton.url})`, platform);
+(Se envió el botón ${para}: ${turno.boton.url})`, platform);
       return { text: turno.boton.cuerpo, fotos: [], revisionHumana: null, boton: turno.boton };
     }
   }
@@ -641,7 +647,7 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
     const history = recortarHistorial(historial);
     marcarLeido?.();
     console.log(`[claude] Calling API for ${platform} user ${userId} (history: ${history.length} msgs)`);
-    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, horasDesdeAnterior: historial.horasDesdeAnterior });
+    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton, sticker } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, horasDesdeAnterior: historial.horasDesdeAnterior, opcionMenu: opcion?.accion === 'bot' ? opcion : null });
     // Lo que costó ya se gastó en Anthropic: se descuenta aunque después no se mande.
     saldo.consumir(clienteId, costoUsd);
     // La reserva ya está hecha en el sistema externo: aunque hayan apagado el bot mientras tanto,
@@ -672,7 +678,7 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
       console.warn(`[pedido] Posible pedido "fantasma" — la respuesta suena a confirmación pero no se llamó crear_pedido: "${reply.slice(0, 80)}"`);
     }
 
-    return { text: reply, fotos, revisionHumana, derivacion, boton, modelo: config.anthropic.model, inputTokens, outputTokens, costoUsd };
+    return { text: reply, fotos, revisionHumana, derivacion, boton, sticker, modelo: config.anthropic.model, inputTokens, outputTokens, costoUsd };
   } catch (err) {
     // Antes acá se borraba todo el historial del número (DELETE en Mensajes) para
     // "resetear" la conversación, pero Mensajes es también el historial que ve el

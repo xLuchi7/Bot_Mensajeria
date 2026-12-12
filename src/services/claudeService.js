@@ -13,6 +13,7 @@ const pasajes = require('./pasajesService');
 const linkCompra = require('./linkCompraService');
 const { costoUsd } = require('../config/precios');
 const { aWhatsApp } = require('./formatoWhatsApp');
+const stickers = require('./stickerService');
 
 // Timeout explícito: el default del SDK es 10 min y una llamada colgada ocupaba un
 // lugar de la cola (MAX_CONCURRENTES) todo ese tiempo. maxRetries: reintenta 429/5xx.
@@ -480,18 +481,22 @@ async function correrTool(clienteId, userId, block, fotos, turno) {
  * @param {Array<{role: string, content: string}>} messages
  * @returns {Promise<{text: string, fotos: Array<{nombre: string, urls: string[]}>, inputTokens: number, outputTokens: number, costoUsd: number|null, escalado: boolean, pedidoCreado: boolean, consultoPedidos: boolean, revisionHumana: {tipo: string, motivo: string} | null}>}
  */
-async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false, reactivado = false, horasDesdeAnterior } = {}) {
+// opcionMenu: { titulo, descripcion } de la opción del menú de bienvenida (acción 'bot') que tocó: pide esa información, no comprar.
+async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false, reactivado = false, horasDesdeAnterior, opcionMenu = null } = {}) {
   const conversationMessages = [...messages];
   const fotos = [];
   const negocio = await cliente.getNegocio(clienteId);
   const checkout = negocio.tipoNegocio === 'pasajes' ? null : await linkCompra.getConfig(clienteId);
-  const turno = { pedidoCreado: false, negocio, derivacion: null, boton: null, checkout, linkCompra: null };
+  const turno = { pedidoCreado: false, negocio, derivacion: null, boton: null, checkout, linkCompra: null, opcionMenu };
   const toolsDelNegocio = toolsDe(negocio, checkout);
   // [prompt fijo con punto de caché, momento actual]: ver momentoActual().
   const systemPrompt = [
     { type: 'text', text: await buildSystemPrompt(clienteId, negocio, checkout), cache_control: { type: 'ephemeral' } },
     { type: 'text', text: momentoActual({ fueraDeHorario, reactivado, horasDesdeAnterior }) },
   ];
+  if (opcionMenu) {
+    systemPrompt.push({ type: 'text', text: `El cliente tocó la opción «${opcionMenu.titulo}»${opcionMenu.descripcion ? ` (${opcionMenu.descripcion})` : ''} del menú: quiere esa información. Contestásela por chat (si te falta el recorrido o la fecha, preguntáselo). No le mandes el link de compra en esta respuesta.` });
+  }
   // Markdown de Claude → formato de WhatsApp (formatoWhatsApp). Si se generó un link de
   // compra, va pegado al final del mensaje que se manda.
   const final = (texto) => {
@@ -563,8 +568,10 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
     });
 
     if (response.stop_reason !== 'tool_use') {
-      const text = final(response.content.find(block => block.type === 'text')?.text?.trim() || TEXTO_VACIO);
-      return { text, fotos, inputTokens, outputTokens, costoUsd: costoTotal, escalado, pedidoCreado, consultoPedidos, revisionHumana: null };
+      // [sticker:nombre] al final (perfil pasajes): sale abajo del mensaje (webhookController) y no queda en el texto
+      const { texto, sticker } = stickers.extraer(response.content.find(block => block.type === 'text')?.text?.trim() || '');
+      const text = final(texto || TEXTO_VACIO);
+      return { text, fotos, inputTokens, outputTokens, costoUsd: costoTotal, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, sticker: negocio.tipoNegocio === 'pasajes' ? sticker : null };
     }
 
     // Revisión humana: se corta acá, sin otra vuelta a Claude. La respuesta al
