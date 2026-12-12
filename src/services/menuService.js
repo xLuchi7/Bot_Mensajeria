@@ -5,8 +5,8 @@ const logs = require('./logService');
 // Cuándo va (cuandoMenu): escribe MENU, o un mensaje que es solo un saludo (aunque la charla siga, salvo que lo último del bot
 // ya haya sido el menú), o el primer mensaje de una conversación nueva aunque sea una pregunta: ahí sale el menú y después
 // Claude contesta la pregunta. No va si arranca queriendo comprar ("quiero un pasaje para el 22"): sigue Claude directo.
-// Cómo sale (armarMenu): botones de WhatsApp visibles sin tocar nada (las 2 primeras opciones + el botón `boton`, que manda
-// la lista completa); con 3 opciones o menos, todas como botones. Al tocar una opción:
+// Cómo sale (armarMenu): un solo mensaje con un solo botón (`boton`, "Ver opciones") que abre la lista con todas las
+// opciones (interactive list). Al tocar una opción:
 //   compra     → botón de compra online (perfil pasajes, /linkCompra)        sin compra online → sigue Claude
 //   mi_pasaje  → sus pasajes con el botón de Mi pasaje (perfil pasajes)       sin pasajes al número → sigue Claude
 //   humano     → revisión humana (tipo: pide_persona | reclamo | accion_equipo) con `respuesta` como mensaje al cliente
@@ -18,7 +18,7 @@ const logs = require('./logService');
 
 const CACHE_MS = 30 * 1000;
 const PREFIJO_ID = 'menu_';
-const ID_LISTA = 'menulista'; // botón que manda la lista completa (no empieza con PREFIJO_ID: no choca con una opción)
+const ID_LISTA = 'menulista'; // botón "lista completa" de los menús con botones que ya se mandaron (no choca con PREFIJO_ID)
 const ACCIONES = new Set(['compra', 'mi_pasaje', 'humano', 'texto', 'escribir', 'bot']);
 const TIPOS_HUMANO = new Set(['pide_persona', 'reclamo', 'accion_equipo']);
 
@@ -133,11 +133,6 @@ function cuandoMenu(texto, { conversacionNueva, ultimoDelBot }) {
   return null;
 }
 
-// Título de botón (WhatsApp: hasta 20): si no entra, sin el emoji del principio.
-function tituloBoton(titulo) {
-  return (titulo.length > 20 ? titulo.replace(/^[^\p{L}\p{N}]+/u, '') : titulo).slice(0, 20);
-}
-
 function listaDe(menu, cuerpo) {
   const interactive = {
     type: 'list',
@@ -154,25 +149,16 @@ function listaDe(menu, cuerpo) {
   return interactive;
 }
 
-// Menú de bienvenida: botones a la vista (interactive) + la lista completa por si Meta rechaza los botones (lista) + texto
-// plano si rechaza todo + la nota que queda en el historial (Claude sabe que ya lo mandó).
+// Menú de bienvenida: el saludo con un solo botón que abre la lista (interactive) + texto plano si Meta lo rechaza + la nota
+// que queda en el historial (Claude sabe que ya lo mandó).
 function armarMenu(menu) {
   const cuerpo = menu.texto.split('{saludo}').join(saludoDelMomento());
-  const botones = menu.opciones.length <= 3
-    ? menu.opciones.map(o => ({ id: PREFIJO_ID + o.id, title: tituloBoton(o.titulo) }))
-    : [...menu.opciones.slice(0, 2).map(o => ({ id: PREFIJO_ID + o.id, title: tituloBoton(o.titulo) })), { id: ID_LISTA, title: menu.boton }];
-  const interactive = {
-    type: 'button',
-    body: { text: cuerpo },
-    action: { buttons: botones.map(b => ({ type: 'reply', reply: b })) },
-  };
-  if (menu.pie) interactive.footer = { text: menu.pie };
   const nota = `${cuerpo}\n${NOTA_MENU} ${menu.opciones.map(o => o.titulo).join(', ')})`;
   const textoPlano = `${cuerpo}\n\n${menu.opciones.map(o => `• ${o.titulo}`).join('\n')}`;
-  return { cuerpo, interactive, lista: listaDe(menu, cuerpo), nota, textoPlano };
+  return { cuerpo, interactive: listaDe(menu, cuerpo), nota, textoPlano };
 }
 
-// Tocó el botón de la lista completa: la lista sola (se abre con un toque).
+// Tocó el botón "lista completa" de un menú con botones que ya se había mandado: la lista sola (se abre con un toque).
 function armarListaCompleta(menu) {
   const cuerpo = 'Estas son todas las opciones 👇';
   const lista = listaDe(menu, cuerpo);

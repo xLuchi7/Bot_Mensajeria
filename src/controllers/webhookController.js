@@ -380,9 +380,9 @@ function responderPendientes(clienteId, phoneNumberId, userId, items) {
   }
 }
 
-// Menú de bienvenida (menuService.armarMenu): botones; si Meta los rechaza, la lista; si tampoco, texto con las opciones.
+// Menú de bienvenida (menuService.armarMenu): la lista con el botón "Ver opciones"; si Meta la rechaza, texto con las opciones.
 async function enviarMenu(phoneNumberId, userId, armado) {
-  for (const interactive of [armado.interactive, armado.lista]) {
+  for (const interactive of [armado.interactive, armado.lista].filter(Boolean)) {
     try {
       await meta.sendWhatsAppList(phoneNumberId, userId, interactive);
       return;
