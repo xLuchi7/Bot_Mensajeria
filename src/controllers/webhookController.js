@@ -15,6 +15,8 @@ const formularios = require('../services/formularioService');
 const campanias = require('../services/campaniaService');
 const menus = require('../services/menuService');
 const pasajes = require('../services/pasajesService');
+const saldo = require('../services/saldoService');
+const stickers = require('../services/stickerService');
 
 // Lo que va a Claude por mensaje: un texto gigante gasta tokens sin sumar nada.
 const MAX_TEXTO_CLAUDE = 2000;
@@ -380,9 +382,9 @@ function responderPendientes(clienteId, phoneNumberId, userId, items) {
   }
 }
 
-// Menú de bienvenida (menuService.armarMenu): la lista con el botón "Ver opciones"; si Meta la rechaza, texto con las opciones.
+// Menú de bienvenida (menuService.armarMenu): la lista (o botones); si Meta la rechaza, el respaldo; si tampoco, texto con las opciones.
 async function enviarMenu(phoneNumberId, userId, armado) {
-  for (const interactive of [armado.interactive, armado.lista].filter(Boolean)) {
+  for (const interactive of [armado.interactive, armado.respaldo].filter(Boolean)) {
     try {
       await meta.sendWhatsAppList(phoneNumberId, userId, interactive);
       return;
@@ -412,9 +414,14 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   // Una opción del menú se resuelve sola si es lo único que llegó (con más mensajes juntos responde Claude).
   const opcionId = lote.length === 1 ? lote[0].opcionId : null;
   const salida = {};
+  // Perfil pasajes: si solo agradece, un sticker de gracias en lugar de gastar una respuesta de Claude
+  if (!opcionId && lote.length === 1 && stickers.esGracias(text) && (await cliente.getNegocio(clienteId)).tipoNegocio === 'pasajes') {
+    if (await stickers.enviar(phoneNumberId, clienteId, userId, 'gracias')) return;
+  }
   const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, reactivado, opcionId, salida, pendientes: lote.map(m => ({ id: m.id, texto: m.texto })) });
   if (respuesta === null) return;
   if (salida.menuAntes) await enviarMenu(phoneNumberId, userId, salida.menuAntes);
+  if (respuesta.menu?.stickerSaludo) await stickers.enviar(phoneNumberId, clienteId, userId, 'hola');
   // Derivación de una venta (pasajes): el mensaje es siempre el mismo y sale al instante; se
   // espera un poco con el "escribiendo..." prendido para que no parezca automático.
   if (respuesta.derivacion) await new Promise(r => setTimeout(r, ESPERA_DERIVACION_MS));
@@ -605,11 +612,12 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
     if (!opcion) {
       const horas = historial.horasDesdeAnterior;
       const conversacionNueva = horas === null || (typeof horas === 'number' && horas >= config.conversation.horasConversacionNueva);
-      const ultimoDelBot = [...historial].reverse().find(t => t.role === 'assistant')?.content || '';
-      const cuando = menus.cuandoMenu(text, { conversacionNueva, ultimoDelBot });
+      const cuando = menus.cuandoMenu(text, { conversacionNueva });
       const menu = cuando ? await menus.getMenu(clienteId) : null;
       if (menu) {
         const armado = menus.armarMenu(menu);
+        // Solo saludó: el sticker de hola va antes del menú (perfil pasajes)
+        armado.stickerSaludo = esPasajes && cuando === 'solo' && (menus.esSaludo(text) || menus.esSaludoCorto(text));
         await conversation.addMessage(clienteId, userId, 'assistant', armado.nota, platform);
         logs.info('menu_enviado', { detalle: { opciones: menu.opciones.length, cuando } });
         if (cuando === 'solo') {
@@ -621,10 +629,21 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
       }
     }
 
+    // Saldo de IA (Portal › Saldo de IA): con el cobro activo y sin saldo no se llama a
+    // Claude; el chat pasa a Atención Humana como cuando falla el bot.
+    if (!await saldo.puedeResponder(clienteId)) {
+      logs.warn('saldo_sin_respuesta', { clienteId, userId });
+      const datos = { tipo: 'error_bot', motivo: 'Se terminó el saldo de IA: recargalo en el portal (Saldo de IA) para que el asistente vuelva a responder' };
+      await revision.activar(clienteId, userId, datos, text);
+      return { text: null, fotos: [], revisionHumana: datos };
+    }
+
     const history = recortarHistorial(historial);
     marcarLeido?.();
     console.log(`[claude] Calling API for ${platform} user ${userId} (history: ${history.length} msgs)`);
     const { text: reply, fotos, inputTokens, outputTokens, costoUsd, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, horasDesdeAnterior: historial.horasDesdeAnterior });
+    // Lo que costó ya se gastó en Anthropic: se descuenta aunque después no se mande.
+    saldo.consumir(clienteId, costoUsd);
     // La reserva ya está hecha en el sistema externo: aunque hayan apagado el bot mientras tanto,
     // el cliente tiene que enterarse de que tiene el lugar guardado.
     if (!derivacion && await seApagoMientrasTanto(clienteId, userId)) return null;

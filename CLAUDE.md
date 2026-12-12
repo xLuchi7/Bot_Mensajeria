@@ -20,6 +20,7 @@ Node + Express 5 webhook for Meta (WhatsApp live; Instagram/Facebook not wired y
 - `system` = fixed prompt (cache breakpoint) + `momentoActual()` (hour granularity). Never put the time or per-reply data in the fixed block; Aprendizajes in fixed order by id.
 - Logs: `logService` (`logs.info/warn/error`), wrap work in `logs.conContexto({ clienteId, userId }, fn)`. Each Claude call logs `claude_llamada` with tokens and `costoUsd` (prices in `src/config/precios.js`: add new models there).
 - Default model `claude-haiku-5-5` (cost matters).
+- **Saldo de IA** (`saldoService`): before calling Claude, `puedeResponder` (cobro on + saldo ≤ 0 → chat to human review); after each reply, `consumir(costoUsd)` debits cost + the Cliente's margin. Fails open on DB errors. Prices in `precios.js` are what clients pay for: keep them right. Details: Portal `docs/FUNCIONES.md` › Saldo de IA.
 
 ## Working
 - Read the minimum: `Grep` to locate, `Read` with `offset/limit`.

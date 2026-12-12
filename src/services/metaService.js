@@ -220,13 +220,14 @@ async function descargarMedia(phoneNumberId, mediaId, maxBytes) {
 
 // Botón con link (perfil pasajes: compra online / "Mi pasaje"): mensaje interactive cta_url. El texto del botón es de hasta 20
 // caracteres; el link lo arma el sistema del Cliente (https).
-async function sendWhatsAppCtaUrl(phoneNumberId, to, { url, encabezado, cuerpo, boton }) {
+async function sendWhatsAppCtaUrl(phoneNumberId, to, { url, encabezado, cuerpo, boton, pie }) {
   const interactive = {
     type: 'cta_url',
     body: { text: cuerpo },
     action: { name: 'cta_url', parameters: { display_text: String(boton || 'Abrir').slice(0, 20), url } },
   };
   if (encabezado) interactive.header = { type: 'text', text: encabezado };
+  if (pie) interactive.footer = { text: pie };
   await postWhatsApp(phoneNumberId, to, 'interactive', { interactive }, { url, texto: cuerpo });
 }
 

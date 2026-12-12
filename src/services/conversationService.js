@@ -147,7 +147,7 @@ async function addMessage(clienteId, userId, role, content, platform, meta = {})
     modelo: [sql.NVarChar(50), modelo],
     enviadoPor: [sql.NVarChar(255), enviadoPor],
   });
-  if (!sinAviso) portalAviso.avisar(clienteId, 'mensaje', userId);
+  if (!sinAviso) portalAviso.avisar(clienteId, 'mensaje', userId, { rol: role, texto: String(content ?? '').slice(0, 600), enviadoPor: enviadoPor ?? undefined });
   return result.recordset[0]?.id ?? null;
 }
 

@@ -2,11 +2,10 @@ const { ejecutar, sql } = require('./db');
 const logs = require('./logService');
 
 // Menú de bienvenida (Clientes.menuBienvenida, JSON que arma el sistema del Cliente; hoy AguirreSRL > Configuración WhatsApp).
-// Cuándo va (cuandoMenu): escribe MENU, o un mensaje que es solo un saludo (aunque la charla siga, salvo que lo último del bot
-// ya haya sido el menú), o el primer mensaje de una conversación nueva aunque sea una pregunta: ahí sale el menú y después
-// Claude contesta la pregunta. No va si arranca queriendo comprar ("quiero un pasaje para el 22"): sigue Claude directo.
-// Cómo sale (armarMenu): un solo mensaje con un solo botón (`boton`, "Ver opciones") que abre la lista con todas las
-// opciones (interactive list). Al tocar una opción:
+// Cuándo va (cuandoMenu): SIEMPRE que alguien saluda o pide el menú (aunque la charla siga y aunque ya se haya mandado), y en el primer
+// mensaje de una conversación nueva aunque sea una pregunta: ahí sale el menú y después Claude contesta la pregunta. No va si arranca queriendo comprar ("quiero un pasaje para el 22"): sigue Claude directo.
+// Cómo sale (armarMenu): UN solo mensaje con botones: las 2 primeras opciones (hoy Comprar pasaje y Estado de mi pasaje) + "Ver opciones",
+// que abre la lista con todas (con 3 opciones o menos, todas como botones). Al tocar una opción:
 //   compra     → botón de compra online (perfil pasajes, /linkCompra)        sin compra online → sigue Claude
 //   mi_pasaje  → sus pasajes con el botón de Mi pasaje (perfil pasajes)       sin pasajes al número → sigue Claude
 //   humano     → revisión humana (tipo: pide_persona | reclamo | accion_equipo) con `respuesta` como mensaje al cliente
@@ -18,7 +17,7 @@ const logs = require('./logService');
 
 const CACHE_MS = 30 * 1000;
 const PREFIJO_ID = 'menu_';
-const ID_LISTA = 'menulista'; // botón "lista completa" de los menús con botones que ya se mandaron (no choca con PREFIJO_ID)
+const ID_LISTA = 'menulista'; // botón que manda la lista completa (no empieza con PREFIJO_ID: no choca con una opción)
 const ACCIONES = new Set(['compra', 'mi_pasaje', 'humano', 'texto', 'escribir', 'bot']);
 const TIPOS_HUMANO = new Set(['pide_persona', 'reclamo', 'accion_equipo']);
 
@@ -104,8 +103,20 @@ function esSaludo(texto) {
   return t.split(' ').every(p => PALABRAS_SALUDO.has(p.replace(/(\w)\1+/g, '$1')));
 }
 
+// "menu", "y el menu?", "mostrame las opciones": menos de 5 palabras y nombra el menú o las opciones.
 function pideMenu(texto) {
-  return PIDE_MENU.has(normalizar(texto));
+  const t = normalizar(texto);
+  if (PIDE_MENU.has(t)) return true;
+  const p = t.split(' ');
+  return p.length <= 5 && p.some(w => w === 'menu' || w === 'opciones');
+}
+
+// "hola que onda", "buenas gente": arranca con un saludo, es corto y no trae una consulta.
+const ARRANCA_SALUDO = /^(hola|ola|holis|holaa+|buen[a-z]*|hey|ey|hi|hello|que tal|como estas|saludos)\b/;
+const TRAE_CONSULTA = /precio|horario|cuant|salida|sale\b|llega|parada|equipaje|mascota|devol|cancel|reclam|cambi|mi pasaje|\d/;
+function esSaludoCorto(texto) {
+  const t = normalizar(texto);
+  return ARRANCA_SALUDO.test(t) && t.split(' ').length <= 4 && !TRAE_CONSULTA.test(t) && !quiereComprar(texto);
 }
 
 function saludoDelMomento() {
@@ -125,15 +136,18 @@ function quiereComprar(texto) {
 
 // 'solo' = va el menú en vez de Claude; 'antes' = va el menú y después contesta Claude; null = sin menú.
 // conversacionNueva: primer mensaje del chat o pasaron horasConversacionNueva desde lo último que se habló.
-// ultimoDelBot: texto del último turno del bot en el historial ('' si no hay).
-function cuandoMenu(texto, { conversacionNueva, ultimoDelBot }) {
-  if (pideMenu(texto)) return 'solo';
-  if (esSaludo(texto)) return String(ultimoDelBot || '').split('\n').pop().startsWith(NOTA_MENU) ? null : 'solo';
+function cuandoMenu(texto, { conversacionNueva }) {
+  if (pideMenu(texto) || esSaludo(texto) || esSaludoCorto(texto)) return 'solo';
   if (conversacionNueva && !quiereComprar(texto)) return 'antes';
   return null;
 }
 
-function listaDe(menu, cuerpo) {
+// Título de botón (WhatsApp: hasta 20): si no entra, sin el emoji del principio.
+function tituloBoton(titulo) {
+  return (titulo.length > 20 ? titulo.replace(/^[^\p{L}\p{N}]+/u, '') : titulo).slice(0, 20);
+}
+
+function listaDe(menu, cuerpo, opciones = menu.opciones) {
   const interactive = {
     type: 'list',
     body: { text: cuerpo },
@@ -141,7 +155,7 @@ function listaDe(menu, cuerpo) {
       button: menu.boton,
       sections: [{
         title: 'Opciones',
-        rows: menu.opciones.map(o => ({ id: PREFIJO_ID + o.id, title: o.titulo, ...(o.descripcion ? { description: o.descripcion } : {}) })),
+        rows: opciones.map(o => ({ id: PREFIJO_ID + o.id, title: o.titulo, ...(o.descripcion ? { description: o.descripcion } : {}) })),
       }],
     },
   };
@@ -149,21 +163,42 @@ function listaDe(menu, cuerpo) {
   return interactive;
 }
 
-// Menú de bienvenida: el saludo con un solo botón que abre la lista (interactive) + texto plano si Meta lo rechaza + la nota
-// que queda en el historial (Claude sabe que ya lo mandó).
+// Botones a la vista: hasta 3 opciones todas; si no, las 2 primeras + el botón de la lista completa (respaldo de la lista).
+function botonesDe(menu, cuerpo, opciones) {
+  const botones = opciones.length <= 3
+    ? opciones.map(o => ({ id: PREFIJO_ID + o.id, title: tituloBoton(o.titulo) }))
+    : [...opciones.slice(0, 2).map(o => ({ id: PREFIJO_ID + o.id, title: tituloBoton(o.titulo) })), { id: ID_LISTA, title: menu.boton }];
+  const interactive = {
+    type: 'button',
+    body: { text: cuerpo },
+    action: { buttons: botones.map(b => ({ type: 'reply', reply: b })) },
+  };
+  if (menu.pie) interactive.footer = { text: menu.pie };
+  return interactive;
+}
+
+// Siempre botones a la vista (hasta 3 opciones todas; si no, 2 + "Ver opciones" que abre la lista). Respaldo si Meta los rechaza: la lista.
+function menuDe(menu, cuerpo, opciones) {
+  const lista = listaDe(menu, cuerpo, opciones);
+  const botones = botonesDe(menu, cuerpo, opciones);
+  return { interactive: botones, respaldo: lista };
+}
+
+// Menú de bienvenida: UN solo mensaje (menuDe: hasta 3 opciones todas como botones; si no, las 2 primeras + "Ver opciones" que abre la
+// lista completa) + respaldo por si Meta lo rechaza + texto plano si rechaza todo + la nota que queda en el historial (Claude sabe que ya lo mandó).
 function armarMenu(menu) {
   const cuerpo = menu.texto.split('{saludo}').join(saludoDelMomento());
   const nota = `${cuerpo}\n${NOTA_MENU} ${menu.opciones.map(o => o.titulo).join(', ')})`;
   const textoPlano = `${cuerpo}\n\n${menu.opciones.map(o => `• ${o.titulo}`).join('\n')}`;
-  return { cuerpo, interactive: listaDe(menu, cuerpo), nota, textoPlano };
+  return { cuerpo, ...menuDe(menu, cuerpo, menu.opciones), nota, textoPlano };
 }
 
-// Tocó el botón "lista completa" de un menú con botones que ya se había mandado: la lista sola (se abre con un toque).
+// Tocó el botón de la lista completa (respaldo con botones): la lista sola (se abre con un toque).
 function armarListaCompleta(menu) {
   const cuerpo = 'Estas son todas las opciones 👇';
   const lista = listaDe(menu, cuerpo);
   const textoPlano = `${cuerpo}\n\n${menu.opciones.map(o => `• ${o.titulo}`).join('\n')}`;
-  return { cuerpo, interactive: lista, lista, nota: `${cuerpo}\n${NOTA_MENU} ${menu.opciones.map(o => o.titulo).join(', ')})`, textoPlano };
+  return { cuerpo, interactive: lista, respaldo: null, nota: `${cuerpo}\n${NOTA_MENU} ${menu.opciones.map(o => o.titulo).join(', ')})`, textoPlano };
 }
 
 // Opción tocada (id del button_reply / list_reply). null = no es del menú o ya no existe (cambiaron el menú): sigue Claude.
@@ -177,4 +212,4 @@ async function opcionElegida(clienteId, opcionId) {
   return menu.opciones.find(o => o.id === id.slice(PREFIJO_ID.length)) || null;
 }
 
-module.exports = { cuandoMenu, getMenu, armarMenu, armarListaCompleta, opcionElegida, esSaludo, pideMenu, quiereComprar, validar };
+module.exports = { cuandoMenu, esSaludoCorto, getMenu, armarMenu, armarListaCompleta, opcionElegida, esSaludo, pideMenu, quiereComprar, validar };

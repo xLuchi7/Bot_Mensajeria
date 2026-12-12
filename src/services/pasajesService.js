@@ -222,7 +222,8 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
     if (!esCompra && !numeroPasaje) return 'Falta el número de pasaje: pedíselo al cliente (está en el ticket o en el mensaje de la compra).';
     try {
       const r = await llamarApi(negocio, esCompra ? '/linkCompra' : '/linkMiPasaje', esCompra ? { userIdChat: userId } : { userIdChat: userId, numeroPasaje });
-      if (esCompra) registrarConsulta(clienteId, userId, 'enviar_link_compra', r.ok ? 'link enviado' : 'compra online no disponible');
+      // origen 'menu': el cliente tocó Comprar pasaje en el menú de bienvenida, no lo pidió Claude
+      if (esCompra) registrarConsulta(clienteId, userId, input.origen === 'menu' ? 'menu_link_compra' : 'enviar_link_compra', r.ok ? 'link enviado' : 'compra online no disponible');
       const url = /^https:\/\//.test(String(r.url || '')) ? r.url : '';
       if (!r.ok || !url) {
         return esCompra

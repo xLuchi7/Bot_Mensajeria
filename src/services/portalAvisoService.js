@@ -32,9 +32,10 @@ function mandar(destino, url, token, cuerpo) {
     });
 }
 
-function avisar(clienteId, tipo, userId) {
+// extra: datos del evento que la pantalla muestra al instante (mensaje: { rol, texto, enviadoPor })
+function avisar(clienteId, tipo, userId, extra = {}) {
   if (!clienteId) return;
-  const cuerpo = { clienteId, tipo, userId: userId ?? undefined };
+  const cuerpo = { clienteId, tipo, userId: userId ?? undefined, ...extra };
 
   const { url, apiToken } = config.portal;
   if (url && apiToken) mandar('Portal', `${url}/api/interno/eventos`, apiToken, cuerpo);
