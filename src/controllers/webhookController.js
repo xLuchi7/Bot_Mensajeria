@@ -635,11 +635,11 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
       }
     }
 
-    // Saldo de IA (Portal › Saldo de IA): con el cobro activo y sin saldo no se llama a
+    // Saldo de IA (Portal › Saldo de IA): con el cobro activo y más de 24 h en negativo no se llama a
     // Claude; el chat pasa a Atención Humana como cuando falla el bot.
     if (!await saldo.puedeResponder(clienteId)) {
       logs.warn('saldo_sin_respuesta', { clienteId, userId });
-      const datos = { tipo: 'error_bot', motivo: 'Se terminó el saldo de IA: recargalo en el portal (Saldo de IA) para que el asistente vuelva a responder' };
+      const datos = { tipo: 'error_bot', motivo: 'Se terminó el saldo de IA (más de 24 h en negativo): recargalo en Saldo de IA para que el asistente vuelva a responder' };
       await revision.activar(clienteId, userId, datos, text);
       return { text: null, fotos: [], revisionHumana: datos };
     }
@@ -647,9 +647,9 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
     const history = recortarHistorial(historial);
     marcarLeido?.();
     console.log(`[claude] Calling API for ${platform} user ${userId} (history: ${history.length} msgs)`);
-    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton, sticker } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, horasDesdeAnterior: historial.horasDesdeAnterior, opcionMenu: opcion?.accion === 'bot' ? opcion : null });
+    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton, sticker } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, horasDesdeAnterior: historial.horasDesdeAnterior, opcionMenu: opcion?.accion === 'bot' ? opcion : null });
     // Lo que costó ya se gastó en Anthropic: se descuenta aunque después no se mande.
-    saldo.consumir(clienteId, costoUsd);
+    saldo.consumir(clienteId, costoUsd, { origen: 'WhatsApp', uso, referencia: userId });
     // La reserva ya está hecha en el sistema externo: aunque hayan apagado el bot mientras tanto,
     // el cliente tiene que enterarse de que tiene el lugar guardado.
     if (!derivacion && await seApagoMientrasTanto(clienteId, userId)) return null;

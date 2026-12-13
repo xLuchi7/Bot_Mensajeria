@@ -508,6 +508,8 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
   let inputTokens = 0;
   let outputTokens = 0;
   let costoTotal = 0;
+  // Uso por separado para el detalle del Saldo de IA (SaldoConsumos): modelo y tokens de todas las vueltas.
+  const uso = { modelo: config.anthropic.model, entrada: 0, salida: 0, cacheEscritura: 0, cacheLectura: 0 };
   let escalado = false;
   let pedidoCreado = false;
   let consultoPedidos = false;
@@ -542,6 +544,11 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
     inputTokens += (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
     outputTokens += u.output_tokens || 0;
     if (costo != null) costoTotal += costo;
+    uso.modelo = response.model || config.anthropic.model;
+    uso.entrada += u.input_tokens || 0;
+    uso.salida += u.output_tokens || 0;
+    uso.cacheEscritura += u.cache_creation_input_tokens || 0;
+    uso.cacheLectura += u.cache_read_input_tokens || 0;
 
     // Una fila por llamada a la API: es la que tiene el costo (sumando costoUsd de
     // las filas 'claude_llamada' se obtiene el gasto real).
@@ -571,7 +578,7 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
       // [sticker:nombre] al final (perfil pasajes): sale abajo del mensaje (webhookController) y no queda en el texto
       const { texto, sticker } = stickers.extraer(response.content.find(block => block.type === 'text')?.text?.trim() || '');
       const text = final(texto || TEXTO_VACIO);
-      return { text, fotos, inputTokens, outputTokens, costoUsd: costoTotal, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, sticker: negocio.tipoNegocio === 'pasajes' ? sticker : null };
+      return { text, fotos, inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, sticker: negocio.tipoNegocio === 'pasajes' ? sticker : null };
     }
 
     // Revisión humana: se corta acá, sin otra vuelta a Claude. La respuesta al
@@ -581,7 +588,7 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
       logs.info('tool_pasar_a_revision_humana', { clienteId, userId, detalle: { input: pedidoRevision.input } });
       const tipo = revision.TIPOS[pedidoRevision.input?.tipo] ? pedidoRevision.input.tipo : 'pide_persona';
       const motivo = String(pedidoRevision.input?.motivo || '').slice(0, 300) || revision.TIPOS[tipo];
-      return { text: revision.MENSAJE_ESPERA, fotos: [], inputTokens, outputTokens, costoUsd: costoTotal, escalado, pedidoCreado, consultoPedidos, revisionHumana: { tipo, motivo } };
+      return { text: revision.MENSAJE_ESPERA, fotos: [], inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: { tipo, motivo } };
     }
 
     conversationMessages.push({ role: 'assistant', content: response.content });
@@ -605,18 +612,18 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
     // cliente es el fijo de derivación y el controller pausa el chat para la persona asignada.
     if (turno.derivacion) {
       const text = pasajes.mensajeDerivacion(negocio, turno.derivacion);
-      return { text, fotos: [], inputTokens, outputTokens, costoUsd: costoTotal, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, derivacion: turno.derivacion };
+      return { text, fotos: [], inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, derivacion: turno.derivacion };
     }
 
     // Pasajes: sale el botón con link (compra online o "Mi pasaje"). Se corta acá: el mensaje es el botón con el texto que armó el sistema.
     if (turno.boton) {
-      return { text: turno.boton.cuerpo, fotos, inputTokens, outputTokens, costoUsd: costoTotal, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, boton: turno.boton };
+      return { text: turno.boton.cuerpo, fotos, inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, boton: turno.boton };
     }
   }
 
   logs.warn('claude_sin_respuesta', { clienteId, userId, detalle: 'Se llegó al tope de 5 vueltas de tools sin respuesta final' });
   if (!turno.linkCompra) throw new Error('Se llegó al tope de 5 vueltas de tools sin respuesta final');
-  return { text: final(''), fotos, inputTokens, outputTokens, costoUsd: costoTotal, escalado, pedidoCreado, consultoPedidos, revisionHumana: null };
+  return { text: final(''), fotos, inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null };
 }
 
 module.exports = { generateResponse };
