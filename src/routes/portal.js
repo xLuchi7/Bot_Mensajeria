@@ -237,10 +237,12 @@ router.post('/formulario', async (req, res) => {
 // Avisos automáticos del Portal (pedido despachado, pago recibido…) fuera de la
 // ventana de 24 h: van como plantilla aprobada por Meta. `texto` es cómo quedó
 // el mensaje armado, para guardarlo en Mensajes y que se vea en el chat.
-// nuevoChat = true (solo con PORTAL_API_TOKEN): también a números que nunca le
-// escribieron al negocio, ej. el link de un carrito abandonado de Shopify.
+// nuevoChat = true: también a números que nunca le escribieron al negocio, ej. el
+// link de un carrito abandonado de Shopify o el pasaje comprado en el sitio de
+// ventas de AguirreSRL. Con cualquier llave: la de un Cliente solo sirve para su
+// clienteId (sale de su propio número y solo con plantillas aprobadas por Meta).
 router.post('/plantilla', async (req, res) => {
-  const nuevoChat = req.body?.nuevoChat === true && req.llave === 'portal';
+  const nuevoChat = req.body?.nuevoChat === true;
   if (nuevoChat && !/^\d{8,15}$/.test(String(req.body?.userId || ''))) {
     return res.status(400).json({ ok: false, error: 'datos_invalidos' });
   }
