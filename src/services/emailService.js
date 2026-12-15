@@ -4,7 +4,7 @@ const nodemailer = require('nodemailer');
 const config = require('../config');
 const logs = require('./logService');
 const { ejecutar, sql } = require('./db');
-const { descifrar } = require('./cryptoService');
+const { cifrar, descifrar, hashCuenta, hayClave } = require('./cryptoService');
 
 const LOGO_PATH = path.join(__dirname, '../../assets/logo.png');
 
@@ -128,7 +128,7 @@ async function enviarNotificacionPedido(email, pedidoId, items, total) {
 
   try {
     await transporter.sendMail({
-      from: `"Bot Mensajería" <${config.email.gmailUser}>`,
+      from: `"Ryu Hub" <${config.email.gmailUser}>`,
       to: email,
       subject: `Nuevo pedido #${pedidoId}`,
       html: armarHtml(pedidoId, items, total),
@@ -180,6 +180,12 @@ async function configDe(clienteId) {
   return valor;
 }
 
+// La dirección va cifrada en EmailConfig (las filas de antes, en claro: tienen '@', lo cifrado no).
+const leerUsuario = v => (String(v).includes('@') ? String(v) : descifrar(v));
+
+// En lo que queda en la base (Logs) la cuenta va tapada: lu***@gmail.com.
+const ocultar = email => String(email || '').replace(/^(.{0,2})[^@]*@/, '$1***@');
+
 const cuentaRyu = (nombreRemitente = null) => ({ transporter, user: config.email.gmailUser, propia: false, nombreRemitente });
 
 async function cuentaDe(clienteId) {
@@ -187,12 +193,14 @@ async function cuentaDe(clienteId) {
   const cfg = await configDe(clienteId);
   if (cfg?.modo === 'gmail' && cfg.usuario && cfg.passwordEnc) {
     let pass = null;
+    let usuario = null;
     try {
       pass = descifrar(cfg.passwordEnc);
+      usuario = leerUsuario(cfg.usuario);
     } catch (err) {
       console.error(`[email] No se pudo descifrar la contraseña del Cliente ${clienteId} (¿TOKEN_ENC_KEY distinta a la del Portal?): ${err.message}`);
     }
-    if (pass) return { transporter: transporterDe(cfg.usuario, pass), user: cfg.usuario, propia: true, nombreRemitente: cfg.nombreRemitente || null };
+    if (pass && usuario) return { transporter: transporterDe(usuario, pass), user: usuario, propia: true, nombreRemitente: cfg.nombreRemitente || null };
     logs.warn('email_cuenta_ilegible', { clienteId, detalle: 'Se usa el Gmail de la plataforma (falta TOKEN_ENC_KEY o es distinta a la del Portal)' });
     return cuentaRyu(cfg.nombreRemitente || null);
   }
@@ -214,7 +222,7 @@ async function marcarErrorCuenta(clienteId, mensaje) {
 // Contador diario por cuenta (Gmail corta en ~500 por día).
 async function enviadosHoy(cuenta) {
   try {
-    const r = await ejecutar('dbo.usp_Bot_EmailEnviosHoy', { cuenta: [sql.NVarChar(200), cuenta] });
+    const r = await ejecutar('dbo.usp_Bot_EmailEnviosHoy', { cuenta: [sql.NVarChar(200), hashCuenta(cuenta)] });
     return r.recordset[0]?.cantidad ?? 0;
   } catch {
     return 0; // sin la tabla todavía: no frena
@@ -223,11 +231,11 @@ async function enviadosHoy(cuenta) {
 
 async function sumarEnvio(cuenta, clienteId) {
   try {
-    const r = await ejecutar('dbo.usp_Bot_EmailEnvioSumar', { cuenta: [sql.NVarChar(200), cuenta] });
+    const r = await ejecutar('dbo.usp_Bot_EmailEnvioSumar', { cuenta: [sql.NVarChar(200), hashCuenta(cuenta)] });
     const total = r.recordset[0]?.cantidad ?? 0;
     const aviso = Math.floor(config.email.limiteDiario * 0.8);
     if (total === aviso || total === config.email.limiteDiario) {
-      logs.warn('email_cuota_cerca', { clienteId, detalle: { cuenta, enviadosHoy: total, limite: config.email.limiteDiario, ayuda: 'Con muchos Clientes en el Gmail de Ryu, pasar a un proveedor transaccional (Resend/Brevo)' } });
+      logs.warn('email_cuota_cerca', { clienteId, detalle: { cuenta: ocultar(cuenta), enviadosHoy: total, limite: config.email.limiteDiario, ayuda: 'Con muchos Clientes en el Gmail de Ryu, pasar a un proveedor transaccional (Resend/Brevo)' } });
     }
   } catch (err) {
     console.error('[email] No se pudo sumar el envío:', err.message);
@@ -252,7 +260,7 @@ function adjuntosInline(imagenes) {
   return lista.length ? lista : undefined;
 }
 
-const limpiarNombre = n => String(n || 'Bot Mensajería').replace(/["\r\n<>]/g, '').slice(0, 100);
+const limpiarNombre = n => String(n || 'Ryu Hub').replace(/["\r\n<>]/g, '').slice(0, 100);
 
 async function enviarEmail({ clienteId, para, asunto, html, texto, remitente, responderA, imagenes }) {
   let cuenta = await cuentaDe(clienteId);
@@ -261,7 +269,7 @@ async function enviarEmail({ clienteId, para, asunto, html, texto, remitente, re
   // Tope diario: solo para los mails de los Clientes (los de la plataforma, como una
   // invitación, salen igual).
   if (clienteId && await enviadosHoy(cuenta.user) >= config.email.limiteDiario) {
-    return { ok: false, error: 'email_cupo_diario', detalle: `${cuenta.user} ya mandó ${config.email.limiteDiario} mails hoy` };
+    return { ok: false, error: 'email_cupo_diario', detalle: `${ocultar(cuenta.user)} ya mandó ${config.email.limiteDiario} mails hoy` };
   }
   const replyTo = responderA && ES_UN_EMAIL.test(String(responderA).trim()) ? String(responderA).trim() : undefined;
   const mail = c => ({
@@ -280,13 +288,13 @@ async function enviarEmail({ clienteId, para, asunto, html, texto, remitente, re
     } catch (err) {
       // Su Gmail rechazó la contraseña: se avisa en el Portal y este mail sale igual por el de la plataforma.
       if (!cuenta.propia || !esErrorDeCuenta(err) || !transporter) throw err;
-      logs.warn('email_cuenta_rechazada', { clienteId, detalle: { cuenta: cuenta.user, error: err.message } });
+      logs.warn('email_cuenta_rechazada', { clienteId, detalle: { cuenta: ocultar(cuenta.user), error: err.message } });
       if (!cuenta.legado) await marcarErrorCuenta(clienteId, 'Gmail rechazó la contraseña de aplicación: generá una nueva y volvé a cargarla.');
       cuenta = cuentaRyu(cuenta.nombreRemitente);
       info = await cuenta.transporter.sendMail(mail(cuenta));
     }
     await sumarEnvio(cuenta.user, clienteId);
-    return { ok: true, messageId: info.messageId, cuenta: cuenta.user };
+    return { ok: true, messageId: info.messageId, cuenta: ocultar(cuenta.user) };
   } catch (err) {
     console.error('[email] Error al enviar mail del portal:', err.message);
     return { ok: false, error: 'email_error', detalle: err.message };
@@ -316,9 +324,37 @@ async function probarCuenta({ usuario, password, remitente }) {
   }
 }
 
+// Las cuentas de GMAIL_CUENTAS_CLIENTES (viejo, ej. Luma) se pasan solas a EmailConfig al
+// arrancar: cifradas, y solo si el Cliente no tiene fila (si ya eligió algo en el Portal, manda
+// eso). Después se puede borrar la variable. Sin TOKEN_ENC_KEY no hace nada.
+async function migrarCuentasViejas() {
+  const cuentas = Object.entries(config.email.cuentasClientes || {});
+  if (!cuentas.length || !hayClave()) return;
+  for (const [id, c] of cuentas) {
+    const clienteId = parseInt(id, 10);
+    const user = String(c?.user || '').trim().toLowerCase();
+    const pass = String(c?.pass || '').replace(/\s+/g, '');
+    if (!clienteId || !ES_UN_EMAIL.test(user) || !pass) continue;
+    try {
+      const r = await ejecutar('dbo.usp_Bot_EmailConfigMigrar', {
+        clienteId: [sql.Int, clienteId],
+        usuario: [sql.NVarChar(500), cifrar(user)],
+        passwordEnc: [sql.NVarChar(500), cifrar(pass)],
+        cuentaHash: [sql.NVarChar(64), hashCuenta(user)],
+      });
+      if (r.recordset[0]?.migrada) {
+        configs.delete(clienteId);
+        logs.info('email_cuenta_migrada', { clienteId, detalle: { cuenta: ocultar(user), ayuda: 'Ya está en EmailConfig: se puede sacar de GMAIL_CUENTAS_CLIENTES' } });
+      }
+    } catch (err) {
+      console.error(`[email] No se pudo pasar la cuenta vieja del Cliente ${clienteId} a EmailConfig: ${err.message}`);
+    }
+  }
+}
+
 function olvidarConfig(clienteId) {
   if (clienteId) configs.delete(Number(clienteId));
   else configs.clear();
 }
 
-module.exports = { enviarNotificacionPedido, enviarEmail, probarCuenta, olvidarConfig };
+module.exports = { enviarNotificacionPedido, enviarEmail, probarCuenta, olvidarConfig, migrarCuentasViejas, ocultar };

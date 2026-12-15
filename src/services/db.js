@@ -75,7 +75,7 @@ function esPasajero(err) {
 /**
  * Ejecuta un stored procedure. Todo el SQL del bot vive en procedures
  * (D:\SQL Scripts\Bot_Mensajeria.sql); acá solo se los llama.
- * @param {string} procedure  ej. 'dbo.usp_Bot_ArticulosBuscar'
+ * @param {string} procedure  ej. 'dbo.usp_Bot_ChatPuedeResponder'
  * @param {Record<string, [any, any]>} params  { nombre: [tipoMssql, valor] }
  * @returns {Promise<import('mssql').IProcedureResult<any>>}
  */

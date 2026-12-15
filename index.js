@@ -99,8 +99,12 @@ app.listen(config.port, () => {
   console.log(`[config] INSTAGRAM_ACCESS_TOKEN: ${estado(config.meta.instagramToken)}`);
   console.log(`[config] PORTAL_API_TOKEN: ${estado(config.portal.apiToken)}`);
 
+  console.log(`[config] GMAIL_USER: ${config.email.gmailUser && config.email.gmailAppPassword ? config.email.gmailUser : 'NOT SET (los mails por defecto no salen)'}`);
+
   getPool()
     .then(() => console.log(`[db] Connected to ${config.db.database} on ${config.db.server}`))
+    // Gmail propio viejo (GMAIL_CUENTAS_CLIENTES) -> EmailConfig cifrado.
+    .then(() => require('./src/services/emailService').migrarCuentasViejas())
     .catch(err => console.error(`[db] Connection failed:`, err.message));
 
   // Horario de atención: a la hora de apertura responde lo que llegó con el negocio cerrado.

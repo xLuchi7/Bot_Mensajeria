@@ -7,6 +7,7 @@ const conversation = require('../services/conversationService');
 const stickers = require('../services/stickerService');
 const logs = require('../services/logService');
 const email = require('../services/emailService');
+const pasarela = require('../services/pasarelaService');
 
 // Endpoints que usa Portal_Mensajeria. El token de WhatsApp vive solo acá: el
 // Portal no habla con Meta, le pide al bot que mande el mensaje.
@@ -49,6 +50,24 @@ router.use(async (req, res, next) => {
   const userId = typeof req.body?.userId === 'string' ? req.body.userId : null;
   const usuario = typeof req.body?.enviadoPor === 'string' ? req.body.enviadoPor : null;
   logs.conContexto({ clienteId, userId, usuario }, next);
+});
+
+// POST /portal/proc { proc, params: { nombre: { tipo, largo?, precision?, escala?, valor } } }
+// Pasarela de procedures usp_Portal_* para RyuHub (solo PORTAL_API_TOKEN). Errores de SQL
+// vuelven como 422 con number/message (RyuHub mira 2627, 50001...). Ver pasarelaService.
+router.post('/proc', async (req, res) => {
+  if (req.llave !== 'portal') return res.status(403).json({ ok: false, error: 'solo_portal' });
+  try {
+    res.json({ ok: true, ...(await pasarela.ejecutarProc(req.body?.proc, req.body?.params)) });
+  } catch (err) {
+    if (err instanceof pasarela.ErrorPasarela) return res.status(400).json({ ok: false, error: err.message });
+    const number = err.number ?? err.originalError?.info?.number ?? null;
+    if (number != null && err.name === 'RequestError') {
+      return res.status(422).json({ ok: false, error: 'sql', number, message: err.message });
+    }
+    console.error(`[portal] /proc ${req.body?.proc}:`, err.message);
+    res.status(500).json({ ok: false, error: 'error_interno', message: err.message });
+  }
 });
 
 // POST /portal/enviar { clienteId, userId, texto, enviadoPor }
@@ -320,10 +339,10 @@ router.post('/email/probar', async (req, res) => {
   }
   const r = await email.probarCuenta({ usuario, password, remitente });
   if (!r.ok) {
-    logs.info('email_prueba_fallida', { detalle: { usuario, error: r.error, mensaje: r.detalle } });
+    logs.info('email_prueba_fallida', { detalle: { usuario: email.ocultar(usuario), error: r.error, mensaje: r.detalle } });
     return res.status(r.error === 'email_error' ? 502 : 400).json({ ok: false, error: r.error, detalle: r.detalle });
   }
-  logs.info('email_prueba_ok', { detalle: { usuario } });
+  logs.info('email_prueba_ok', { detalle: { usuario: email.ocultar(usuario) } });
   res.json({ ok: true });
 });
 

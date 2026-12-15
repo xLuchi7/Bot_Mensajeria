@@ -36,4 +36,20 @@ function descifrar(valor) {
   return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
 }
 
-module.exports = { descifrar, hayClave: () => Boolean(claveCifrado()) };
+// Para la cuenta de Gmail vieja (GMAIL_CUENTAS_CLIENTES) que se pasa sola a EmailConfig.
+function cifrar(texto) {
+  if (texto == null) return null;
+  const key = claveCifrado();
+  if (!key) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(String(texto), 'utf8'), cipher.final()]);
+  return [iv, cipher.getAuthTag(), enc].map(b => b.toString('base64')).join('.');
+}
+
+// Las direcciones de Gmail van cifradas en EmailConfig; para contar envíos por cuenta
+// (EmailEnvios) y cruzar con EmailConfig.cuentaHash se usa este hash, nunca la dirección.
+// Igual al hashCuenta del Portal.
+const hashCuenta = email => crypto.createHash('sha256').update(String(email || '').trim().toLowerCase()).digest('hex');
+
+module.exports = { cifrar, descifrar, hashCuenta, hayClave: () => Boolean(claveCifrado()) };
