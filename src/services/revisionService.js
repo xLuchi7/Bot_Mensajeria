@@ -146,6 +146,18 @@ async function datosAlerta(clienteId, userId) {
   return r.recordset[0] ?? null;
 }
 
+// WhatsApp necesita el número internacional; cargado sin código de país ("3873300107") Meta lo rechaza con "(#100) Invalid
+// parameter" y el aviso nunca llega. Argentina: los celulares van como 549 + característica + número (10 dígitos).
+// Sin código de país se toma el del número del negocio (Clientes.telefono); en otros países se deja como está.
+function aInternacional(numero, telefonoNegocio) {
+  let d = String(numero || '').replace(/\D/g, '').replace(/^00/, '');
+  const negocio = String(telefonoNegocio || '').replace(/\D/g, '');
+  if (/^54\d{10}$/.test(d)) return `549${d.slice(2)}`;
+  if (/^0\d{10}$/.test(d)) d = d.slice(1);
+  if (d.length === 10 && negocio.startsWith('54')) return `549${d}`;
+  return d;
+}
+
 // Aviso por WhatsApp al número de alertas. Primero texto libre (anda si ese número
 // le escribió al bot en las últimas 24 hs); si WhatsApp lo rechaza y hay una
 // plantilla, se manda la plantilla: la del número del Cliente (la crea el Portal al
@@ -153,7 +165,7 @@ async function datosAlerta(clienteId, userId) {
 async function alertar(phoneNumberId, clienteId, userId, { tipo, motivo }, textoCliente) {
   try {
     const datos = await datosAlerta(clienteId, userId);
-    const destino = (datos?.telefonoAlertas || '').replace(/\D/g, '');
+    const destino = aInternacional(datos?.telefonoAlertas, datos?.telefono);
     if (!destino) {
       logs.warn('alerta_sin_numero', { clienteId, userId, detalle: 'El Cliente no tiene número de alertas configurado (Mi Negocio)' });
       return;
@@ -192,4 +204,4 @@ async function alertar(phoneNumberId, clienteId, userId, { tipo, motivo }, texto
   }
 }
 
-module.exports = { MENSAJE_ESPERA, TIPOS, detectar, activar, atender, alertar };
+module.exports = { MENSAJE_ESPERA, TIPOS, detectar, activar, atender, alertar, aInternacional };

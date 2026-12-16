@@ -15,6 +15,9 @@ const blob = require('./blobService');
 // pendientes: [{ id, texto }] de los mensajes del cliente que esta respuesta tiene que contestar.
 const ENCABEZADO_SIN_RESPUESTA = '(Mensajes anteriores del cliente que quedaron sin respuesta. Son SOLO contexto: no los contestes uno por uno; pueden estar viejos o ya resueltos)';
 const ENCABEZADO_NUEVO = '(Mensaje nuevo del cliente: respondé esto)';
+// Lo que mandó una persona del negocio (Portal, celular, ERP) o un aviso del sistema del negocio, no el bot: así Claude
+// sabe que eso ya lo respondió el equipo (prompts/reglasGenerales.txt). Si Claude la copia, claudeService la saca.
+const MARCA_EQUIPO = '[Equipo]';
 const DIAS = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
 
 // "[vie 28/11 14:32] " en hora de Argentina (Mensajes.createdAt es UTC)
@@ -66,7 +69,7 @@ async function getHistory(clienteId, userId, { pendientes = [] } = {}) {
 
   const turnos = [];
   for (const f of contexto) {
-    const texto = f.role === 'user' ? `${marca(f.createdAt)}${f.content}` : f.content;
+    const texto = f.role === 'user' ? `${marca(f.createdAt)}${f.content}` : f.enviadoPor ? `${MARCA_EQUIPO} ${f.content}` : f.content;
     const ultimo = turnos[turnos.length - 1];
     if (ultimo && ultimo.role === f.role) ultimo.content += `\n${texto}`;
     else if (turnos.length || f.role === 'user') turnos.push({ role: f.role, content: texto });
@@ -86,6 +89,27 @@ async function getHistory(clienteId, userId, { pendientes = [] } = {}) {
   });
   turnos.horasDesdeAnterior = horasDesdeAnterior;
   return turnos;
+}
+
+// Lo último que se le mandó al cliente antes de estos mensajes nuevos (para los cierres, cierreService):
+// { delEquipo: lo mandó una persona o el sistema del negocio (enviadoPor), pregunta: el último texto termina en "?" }.
+// null = no hay nada antes. Un sticker o una foto no cuentan como texto.
+const ES_ADJUNTO = /^\[(Sticker|Foto|Video|Audio|Nota de voz|Documento|Archivo)[\]:]/;
+async function ultimoEnviado(clienteId, userId, pendientes = []) {
+  const result = await ejecutar('dbo.usp_Bot_MensajesHistorialContexto', {
+    clienteId: [sql.Int, clienteId],
+    userId: [sql.NVarChar(100), userId],
+    max: [sql.Int, 15],
+  });
+  const ids = pendientes.map(p => Number(p.id)).filter(Boolean);
+  const primero = ids.length ? Math.min(...ids) : Infinity;
+  const antes = result.recordset.filter(f => f.role === 'assistant' && f.content && Number(f.id) < primero);
+  if (!antes.length) return null;
+  const texto = antes.filter(f => !ES_ADJUNTO.test(f.content)).at(-1);
+  return {
+    delEquipo: Boolean(antes.at(-1).enviadoPor || texto?.enviadoPor),
+    pregunta: /\?\s*$/.test(String(texto?.content || '').trim()),
+  };
 }
 
 // Historial anterior (usp_Bot_MensajesHistorial, sin fechas, cortado en historialDesdeId): solo mientras falte el SQL nuevo.
@@ -197,4 +221,4 @@ async function addAdjunto(clienteId, userId, role, platform, adjunto, { enviadoP
   return result.recordset[0]?.id ?? null;
 }
 
-module.exports = { getHistory, addMessage, addAdjunto, textoAdjunto, ponerPendientesAlFinal };
+module.exports = { MARCA_EQUIPO, getHistory, ultimoEnviado, addMessage, addAdjunto, textoAdjunto, ponerPendientesAlFinal };

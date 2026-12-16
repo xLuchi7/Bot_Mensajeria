@@ -7,7 +7,7 @@ const logs = require('./logService');
 // Stickers propios del Cliente (perfil pasajes): assets/stickers/aguirre/{nombre}.webp (los mismos que AguirreSRL ofrece en Chats).
 // Cuándo sale cada uno (siempre DEBAJO del mensaje):
 //   hola           antes del menú de bienvenida cuando solo saludaron (webhookController)
-//   de-nada        cuando solo agradecen, en lugar de una respuesta de Claude
+//   de-nada        cuando solo agradecen y lo último lo dijo el bot, en lugar de una respuesta de Claude (cierreService)
 //   confirmado     reserva hecha en el chat (derivación) · AguirreSRL: reserva desde la página y fecha abierta elegida (/portal/sticker)
 //   un-momento     pasa a revisión humana ("esperame que lo consulto")
 //   pasaje-listo   AguirreSRL: compra pagada (online, mostrador o derivación vendida) (/portal/sticker)
@@ -24,16 +24,6 @@ function leer(nombre) {
     try { cache.set(nombre, fs.readFileSync(path.join(DIR, `${nombre}.webp`))); } catch { cache.set(nombre, null); }
   }
   return cache.get(nombre);
-}
-
-function normalizar(t) {
-  return String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/(\w)\1{2,}/g, '$1').replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
-// Solo agradece: "gracias", "muchas gracias!", "ok gracias", "genial gracias"... (sin una pregunta ni otra cosa)
-function esGracias(texto) {
-  const t = normalizar(texto);
-  return t.length <= 30 && /^((ok|oka|dale|listo|perfecto|genial|joya|buenisimo|barbaro|excelente|muchas|muchisimas|mil)\s+)*gracias(\s+(por todo|igual|che|chau))?$/.test(t);
 }
 
 // { texto sin la marca, sticker elegido o null }. Solo vale un nombre de la lista; si escribió varios, el último
@@ -69,4 +59,4 @@ async function enviar(phoneNumberId, clienteId, userId, nombre, { enviadoPor = n
   }
 }
 
-module.exports = { enviar, esGracias, extraer, deRespuesta, NOMBRES };
+module.exports = { enviar, extraer, deRespuesta, NOMBRES };

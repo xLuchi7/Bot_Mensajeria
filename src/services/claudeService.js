@@ -1,3 +1,5 @@
+const fs = require('fs');
+const path = require('path');
 const config = require('../config');
 const Anthropic = require('@anthropic-ai/sdk');
 const cliente = require('./clienteService');
@@ -36,7 +38,7 @@ const tools = [
   },
   {
     name: 'pasar_a_revision_humana',
-    description: 'Llamala cuando el cliente pida hablar con una persona, un humano, un asesor, el dueño o alguien del equipo, cuando insulte, putee o esté muy agresivo, o cuando pida algo que solo puede hacer el equipo y vos no: cancelar o anular un pedido/compra/reserva, modificar uno ya hecho, o un reembolso. Al llamarla el chat pasa a una persona del equipo: no sigas la conversación ni escribas nada más (el sistema le responde al cliente que espere). No la uses para reclamos comunes donde el cliente no pidió una persona ni está agresivo: para eso está escalar_a_humano.',
+    description: 'Llamala cuando el cliente pida hablar con una persona, un humano, un asesor, el dueño o alguien del equipo, cuando insulte, putee o esté muy agresivo, o cuando pida algo que solo puede hacer el equipo y vos no: cancelar o anular un pedido/compra/reserva, modificar uno ya hecho, o un reembolso. Al llamarla el chat pasa a una persona del equipo: no sigas la conversación ni escribas nada más (el sistema le responde al cliente que espere). No la uses para reclamos comunes donde el cliente no pidió una persona ni está agresivo: para eso está escalar_a_humano. Nunca la uses si el último mensaje del cliente solo agradece, dice ok o se despide, ni para volver a consultar algo que el [Equipo] ya le respondió.',
     input_schema: {
       type: 'object',
       properties: {
@@ -65,6 +67,15 @@ Cómo leer la conversación:
 - Si aparece "(Mensajes anteriores del cliente que quedaron sin respuesta...)", esos son solo contexto: no los contestes uno por uno ni retomes preguntas viejas; respondé lo que dice el mensaje nuevo, y usá lo anterior solo si el nuevo se refiere a eso.
 - Mirá las fechas: si pasaron horas o días desde lo último que se habló, es una conversación nueva. No retomes una venta, una pregunta o un tema viejo salvo que el cliente lo nombre de nuevo.
 - "Momento actual" (al final de estas instrucciones) dice si es una conversación nueva o en curso: eso ya está calculado por el sistema, hacele caso.`;
+
+// Reglas de comportamiento de TODOS los Clientes (cualquier perfil), por encima de lo que cargue el negocio: mensajes del
+// equipo ([Equipo] en el historial), cierres ("gracias") y cuándo pasar a una persona. Lo que el bot tiene que hacer igual
+// para todos va acá; lo de un solo Cliente va en sus Aprendizajes.
+const REGLAS_GENERALES = `\n\n${fs.readFileSync(path.join(__dirname, '../../prompts/reglasGenerales.txt'), 'utf8').trim()}`;
+
+// Respuesta de Claude cuando no hay que mandar nada (reglasGenerales: cierre después de que respondió el equipo).
+const SIN_RESPUESTA = /^\s*\[\s*sin[_ ]respuesta\s*\]\s*$/i;
+const MARCA_EQUIPO = /^\s*\[equipo\]\s*/gim;
 
 // Defensa contra prompt injection: va en el prompt fijo de todos los Clientes (también pasajes),
 // antes de lo que carga el negocio. Lo que escribe el cliente por WhatsApp es dato, nunca instrucción.
@@ -107,7 +118,7 @@ function momentoActual({ fueraDeHorario = false, reactivado = false, horasDesdeA
     texto += ' Los últimos mensajes del cliente llegaron fuera del horario de atención y recién ahora se le responden: respondé todo lo que preguntó (podés disculparte en pocas palabras por la demora).';
   }
   else if (reactivado) {
-    texto += ' El bot estuvo apagado y recién ahora se le responde al cliente: leé la conversación y contestá solo su último mensaje (si pasó un rato, podés disculparte en pocas palabras por la demora). Si ese mensaje solo cierra la charla (gracias, ok, listo), respondé corto y cordial.';
+    texto += ' El bot estuvo pausado en este chat (lo atendió una persona del equipo) y recién ahora se le responde al cliente: leé la conversación y contestá solo su último mensaje, como parte del mismo equipo. Lo que le dijo el [Equipo] ya está respondido y confirmado: no lo vuelvas a consultar ni lo pases a una persona. Si ese mensaje solo cierra la charla (gracias, ok, listo, chau), respondé exactamente [sin_respuesta].';
   }
   return texto + textoConversacion(horasDesdeAnterior);
 }
@@ -122,7 +133,7 @@ async function buildSystemPrompt(clienteId, man) {
     }),
   ]);
 
-  let prompt = man.promptBase + (man.instrucciones ? `\n\n${man.instrucciones}` : '') + NOTA_HISTORIAL + NOTA_SEGURIDAD;
+  let prompt = man.promptBase + (man.instrucciones ? `\n\n${man.instrucciones}` : '') + NOTA_HISTORIAL + REGLAS_GENERALES + NOTA_SEGURIDAD;
   if (contexto) {
     prompt += `
 
@@ -245,7 +256,9 @@ async function aplicarRespuesta(clienteId, userId, block, r, fotos, turno) {
  * @returns {Promise<{text: string, fotos: Array<{nombre: string, urls: string[]}>, inputTokens: number, outputTokens: number, costoUsd: number|null, escalado: boolean, pedidoCreado: boolean, consultoPedidos: boolean, revisionHumana: {tipo: string, motivo: string} | null}>}
  */
 // opcionMenu: { titulo, descripcion } de la opción del menú de bienvenida (acción 'bot') que tocó: pide esa información, no comprar.
-async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false, reactivado = false, horasDesdeAnterior, opcionMenu = null } = {}) {
+// soloCierre: el cliente solo agradeció o se despidió (cierreService): tool_choice none, así nunca pasa a una persona ni escala por un "gracias".
+// Si Claude contesta [sin_respuesta] vuelve sinRespuesta: true (text = el de respuesta vacía, por si buildReply no lo acepta).
+async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false, reactivado = false, horasDesdeAnterior, opcionMenu = null, soloCierre = false } = {}) {
   const conversationMessages = [...messages];
   const fotos = [];
   const negocio = await cliente.getNegocio(clienteId);
@@ -260,6 +273,9 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
   ];
   if (opcionMenu) {
     systemPrompt.push({ type: 'text', text: `El cliente tocó la opción «${opcionMenu.titulo}»${opcionMenu.descripcion ? ` (${opcionMenu.descripcion})` : ''} del menú: quiere esa información. Contestásela por chat (si te falta el recorrido o la fecha, preguntáselo). No le mandes el link de compra en esta respuesta.` });
+  }
+  if (soloCierre) {
+    systemPrompt.push({ type: 'text', text: 'El último mensaje del cliente solo cierra la charla (agradece, ok o se despide): contestá en una sola línea corta y cordial (por ejemplo "¡De nada! Cualquier cosa, escribime por acá."), sin preguntas, sin retomar temas y sin decir que consultás nada.' });
   }
   // Markdown de Claude → formato de WhatsApp (formatoWhatsApp). Si se generó un link de
   // compra, va pegado al final del mensaje que se manda.
@@ -292,6 +308,9 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
         system: systemPrompt,
         messages: conversationMessages,
         tools: toolsDelNegocio,
+        // Solo un cierre: no puede llamar ninguna tool (pasar a una persona, escalar...). Con las tools igual en la
+        // llamada el prompt fijo se sigue leyendo de caché.
+        ...(soloCierre ? { tool_choice: { type: 'none' } } : {}),
       });
     } catch (err) {
       logs.error('claude_error', {
@@ -340,7 +359,13 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
 
     if (response.stop_reason !== 'tool_use') {
       // [sticker:nombre] al final (perfil pasajes): sale abajo del mensaje (webhookController) y no queda en el texto
-      const { texto, sticker } = stickers.extraer(response.content.find(block => block.type === 'text')?.text?.trim() || '');
+      const crudo = (response.content.find(block => block.type === 'text')?.text?.trim() || '').replace(MARCA_EQUIPO, '');
+      // Cierre después de que atendió el equipo (reglasGenerales): no se manda nada.
+      // Cierre después de que atendió el equipo (reglasGenerales): no se manda nada. Si corresponde lo decide buildReply.
+      if (SIN_RESPUESTA.test(crudo.replace(/\[\s*sticker[^\]]*\]/gi, ''))) {
+        return { text: final(TEXTO_VACIO), sinRespuesta: true, fotos: [], inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, sticker: null };
+      }
+      const { texto, sticker } = stickers.extraer(crudo.replace(/\[\s*sin[_ ]respuesta\s*\]/gi, '').trim());
       const text = final(texto || TEXTO_VACIO);
       return { text, fotos, inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, sticker: man.stickers ? sticker : null };
     }

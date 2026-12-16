@@ -17,6 +17,7 @@ const menus = require('../services/menuService');
 const pasajes = require('../services/pasajesService');
 const saldo = require('../services/saldoService');
 const stickers = require('../services/stickerService');
+const cierres = require('../services/cierreService');
 
 // Lo que va a Claude por mensaje: un texto gigante gasta tokens sin sumar nada.
 const MAX_TEXTO_CLAUDE = 2000;
@@ -409,17 +410,40 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   const fueraDeHorario = lote.some(m => m.fueraDeHorario);
   const reactivado = lote.some(m => m.reactivado);
   const inicio = Date.now();
-  // Los pendientes de la noche o de cuando el bot estaba apagado no tienen el id de WhatsApp (no se guarda en Mensajes).
-  if (ultimo) await meta.sendTypingIndicator(phoneNumberId, ultimo.waMessageId);
   // Una opción del menú se resuelve sola si es lo único que llegó (con más mensajes juntos responde Claude).
   const opcionId = lote.length === 1 ? lote[0].opcionId : null;
   const salida = {};
-  // Perfil pasajes: si solo agradece, el sticker de "de nada" en lugar de gastar una respuesta de Claude
   const esPasajes = (await cliente.getNegocio(clienteId)).tipoNegocio === 'pasajes';
-  if (!opcionId && lote.length === 1 && stickers.esGracias(text) && esPasajes) {
-    if (await stickers.enviar(phoneNumberId, clienteId, userId, 'de-nada')) return;
+  const pendientes = lote.map(m => ({ id: m.id, texto: m.texto }));
+
+  // Cierre ("gracias", "bien gracias", "chau", 👍), regla de TODOS los Clientes (cierreService): nunca pasa a una persona.
+  // Si lo atendió el equipo (lo último se lo mandó una persona) o el bot se acaba de reactivar en el chat: no se responde nada.
+  // Si lo último lo dijo el bot: pasajes manda el sticker "de nada"; si no, Claude una línea corta sin tools.
+  // Un "dale/ok gracias" que contesta una pregunta no es cierre: sigue el camino normal.
+  let soloCierre = false;
+  const cierre = opcionId ? null : cierres.analizar(text);
+  if (cierre?.cierre) {
+    const anterior = await conversation.ultimoEnviado(clienteId, userId, pendientes).catch(err => {
+      console.error(`[cierre] No se pudo leer lo último enviado a ${userId}:`, err.message);
+      return null;
+    });
+    if (!(cierre.afirma && anterior?.pregunta)) {
+      if (reactivado || anterior?.delEquipo) {
+        marcarLeido?.();
+        logs.info('cierre_sin_respuesta', { detalle: { motivo: reactivado ? 'bot reactivado en el chat' : 'lo atendió el equipo', mensaje: text.slice(0, 200) } });
+        return;
+      }
+      if (esPasajes && cierre.agradece && await stickers.enviar(phoneNumberId, clienteId, userId, 'de-nada')) {
+        marcarLeido?.();
+        return;
+      }
+      soloCierre = true;
+    }
   }
-  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, reactivado, opcionId, salida, pendientes: lote.map(m => ({ id: m.id, texto: m.texto })) });
+
+  // Los pendientes de la noche o de cuando el bot estaba apagado no tienen el id de WhatsApp (no se guarda en Mensajes).
+  if (ultimo) await meta.sendTypingIndicator(phoneNumberId, ultimo.waMessageId);
+  const respuesta = await buildReply(clienteId, 'whatsapp', userId, text, { marcarLeido, fueraDeHorario, reactivado, opcionId, salida, soloCierre, pendientes });
   if (respuesta === null) return;
   if (salida.menuAntes) await enviarMenu(phoneNumberId, userId, salida.menuAntes);
   if (respuesta.menu?.stickerSaludo) await stickers.enviar(phoneNumberId, clienteId, userId, 'hola');
@@ -588,7 +612,8 @@ function reclamoAutoPermitido(clienteId, userId) {
 // El mensaje del cliente ya está guardado (procesarMensajeWhatsApp). `text` son
 // los mensajes juntados, para las detecciones; Claude los ve en el historial.
 // salida.menuAntes: el menú de bienvenida que hay que mandar antes de la respuesta de Claude (cuandoMenu 'antes').
-async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false, reactivado = false, pendientes = [], opcionId = null, salida = null } = {}) {
+// soloCierre: el cliente solo agradeció o se despidió (responderLote): sin menú y Claude sin tools.
+async function buildReply(clienteId, platform, userId, text, { marcarLeido, fueraDeHorario = false, reactivado = false, pendientes = [], opcionId = null, salida = null, soloCierre = false } = {}) {
   const negocio = await cliente.getNegocio(clienteId);
   const esPasajes = negocio.tipoNegocio === 'pasajes';
 
@@ -615,7 +640,7 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
     let historial = await conversation.getHistory(clienteId, userId, { pendientes });
     // Menú de bienvenida (menuService.cuandoMenu): 'solo' = en vez de Claude; 'antes' = conversación nueva con una pregunta:
     // sale el menú y Claude contesta después (con la nota del menú en el historial, no vuelve a saludar).
-    if (!opcion) {
+    if (!opcion && !soloCierre) {
       const horas = historial.horasDesdeAnterior;
       const conversacionNueva = horas === null || (typeof horas === 'number' && horas >= config.conversation.horasConversacionNueva);
       const cuando = menus.cuandoMenu(text, { conversacionNueva });
@@ -647,9 +672,19 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
     const history = recortarHistorial(historial);
     marcarLeido?.();
     console.log(`[claude] Calling API for ${platform} user ${userId} (history: ${history.length} msgs)`);
-    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton, sticker } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, horasDesdeAnterior: historial.horasDesdeAnterior, opcionMenu: opcion?.accion === 'bot' ? opcion : null });
+    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton, sticker, sinRespuesta } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, soloCierre, horasDesdeAnterior: historial.horasDesdeAnterior, opcionMenu: opcion?.accion === 'bot' ? opcion : null });
     // Lo que costó ya se gastó en Anthropic: se descuenta aunque después no se mande.
     saldo.consumir(clienteId, costoUsd, { origen: 'WhatsApp', uso, referencia: userId });
+    // Claude decidió no responder (reglasGenerales: cierre después de que atendió el equipo). Solo se acepta si el cliente
+    // no preguntó nada y el chat lo venía atendiendo una persona; si no, sale el texto de respuesta vacía.
+    if (sinRespuesta) {
+      const anterior = text.includes('?') ? null : reactivado ? { delEquipo: true } : await conversation.ultimoEnviado(clienteId, userId, pendientes).catch(() => null);
+      if (anterior?.delEquipo) {
+        logs.info('cierre_sin_respuesta', { detalle: { motivo: 'lo decidió Claude', mensaje: text.slice(0, 200) } });
+        return null;
+      }
+      logs.warn('sin_respuesta_rechazado', { detalle: { mensaje: text.slice(0, 200) } });
+    }
     // La reserva ya está hecha en el sistema externo: aunque hayan apagado el bot mientras tanto,
     // el cliente tiene que enterarse de que tiene el lugar guardado.
     if (!derivacion && await seApagoMientrasTanto(clienteId, userId)) return null;

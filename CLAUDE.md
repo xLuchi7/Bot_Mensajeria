@@ -10,6 +10,7 @@ Node + Express 5 webhook for Meta (WhatsApp live; Instagram/Facebook not wired y
 - **Dates**: new columns in Argentina time `DATEADD(HOUR, -3, GETDATE())`; old tables (`Mensajes`, `Pedidos`, `Escalamientos`, `Chats`) stay UTC.
 - `Mensajes` is never deleted (Portal audit log); history is limited at read time (`MAX_HISTORY`).
 - **Behavior for one Cliente** ("ante X, decí Y") → `Aprendizajes` row (idempotent INSERT in the SQL file, `creadoPor = N'Configuración inicial'`), not `base.txt` or `contextoNegocio`.
+- **Behavior for ALL Clientes** (any profile) → `prompts/reglasGenerales.txt` (always in the fixed prompt, above the business prompt/aprendizajes); deterministic guards in code when the model must not decide.
 - Changes to procedures/columns used by the Portal or AguirreSRL: check those repos too.
 - Commits only when asked, messages in English.
 
