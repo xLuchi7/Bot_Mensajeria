@@ -29,7 +29,7 @@ const MENSAJE_DERIVACION_SIN_ASIGNAR = '¡Perfecto, {nombre}! Ya te guardé el l
 const tools = [
   {
     name: 'enviar_link_compra',
-    description: 'Le manda al cliente el botón para COMPRAR su pasaje online: elige el viaje, las fechas, los asientos, carga sus datos y paga con Mercado Pago (tarjeta de crédito, débito, dinero en cuenta o QR); al pagar le llega el pasaje y la factura. Llamala apenas el cliente quiere viajar, sacar, comprar o reservar un pasaje. Después de llamarla no escribas nada: el sistema manda el botón con su texto. Si devuelve que no está disponible, seguí la venta por chat como siempre.',
+    description: 'Le manda al cliente el botón para COMPRAR su pasaje online: elige el viaje, las fechas, los asientos, carga sus datos y paga con Mercado Pago (tarjeta de crédito, débito, dinero en cuenta o QR); al pagar le llega el pasaje y la factura. Llamala cuando el cliente dice que quiere sacar, comprar o reservar un pasaje; no cuando solo pregunta si hay viajes, lugares, horarios o precios (eso se contesta por chat). Después de llamarla no escribas nada: el sistema manda el botón con su texto. Si devuelve que no está disponible, seguí la venta por chat como siempre.',
     input_schema: { type: 'object', properties: {}, required: [] },
   },
   {
@@ -231,8 +231,12 @@ async function ejecutar(negocio, clienteId, userId, block, turno, fotos = []) {
   if (block.name === 'enviar_link_compra' || block.name === 'enviar_link_mi_pasaje') {
     if (turno.boton) return 'El botón ya sale en esta respuesta: no escribas nada más.';
     const esCompra = block.name === 'enviar_link_compra';
-    // Tocó una opción de consulta del menú (Horarios y precios, Paradas...): pidió información, no comprar
-    if (esCompra && turno.opcionMenu) return 'No mandes el link: el cliente pidió información, no comprar. Contestale por chat lo que preguntó; si después quiere comprar, ahí ofrecele el botón.';
+    // Modo información (tocó Horarios y precios, Paradas, Preguntame lo que sea... y no dijo que quiere comprar): sin link.
+    // Si en esa misma respuesta ya escribió la información, claudeService la manda tal cual (turno.linkBloqueado).
+    if (esCompra && (turno.opcionMenu || turno.modoInformacion)) {
+      turno.linkBloqueado = true;
+      return 'No mandes el link: el cliente está pidiendo información, no comprar. Contestale por chat lo que preguntó; al final podés preguntarle si quiere que le mandes el link para comprar.';
+    }
     const numeroPasaje = String(input.numeroPasaje ?? '').replace(/\D/g, '').slice(0, 10);
     if (!esCompra && !numeroPasaje) return 'Falta el número de pasaje: pedíselo al cliente (está en el ticket o en el mensaje de la compra).';
     try {
@@ -380,4 +384,14 @@ function mensajeDerivacion(negocio, derivacion) {
   return mensaje.replace(/,\s*!/g, '!').replace(/\s{2,}/g, ' ').trim();
 }
 
-module.exports = { tools, NOMBRES, ejecutar, mensajeDerivacion, llamarApi, paradasParaPrompt, MENSAJE_DERIVACION };
+// El cliente dice que quiere comprar / reservar / el link (no una pregunta de horarios, precios o lugares): sale del modo información.
+const QUIERE_COMPRAR = /\b(compr(o|ar|arlo|arla|arlos|arlas|amos|emos)|reserv(o|ar|ame|amelo|amelos|enme|alo|alos)|sac(a|o|ar|arlo|arlos|ame|amelo|amelos|arme)|quiero (el|ese|un|una|los|esos|las|dos|tres|cuatro|\d+) ?(pasajes?|boletos?|lugar(es)?|asientos?)|me (lo|los|la|las) llevo|(link|enlace|boton) (de|para) (compra|comprar|pagar)|pasame el (link|enlace|boton))\b/;
+// También acepta el link que el bot le ofreció en su último mensaje ("¿Querés que te mande el link?" -> "sí", "dale").
+const ACEPTA = /^\W*(si+|sip|dale|ok|oka|okey|bueno|listo|de una|obvio|claro|perfecto|genial|por favor|porfa|mand(a|ame|amelo|alo)|pas(ame|amelo|alo))\b/;
+const normalizar = texto => String(texto || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+const quiereComprar = (texto, ultimoDelBot = '') => {
+  const t = normalizar(texto);
+  return QUIERE_COMPRAR.test(t) || (/\b(link|enlace|boton)\b[^?]*\?/.test(normalizar(ultimoDelBot)) && ACEPTA.test(t));
+};
+
+module.exports = { tools, NOMBRES, ejecutar, mensajeDerivacion, llamarApi, paradasParaPrompt, quiereComprar, MENSAJE_DERIVACION };

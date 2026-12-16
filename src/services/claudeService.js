@@ -258,13 +258,14 @@ async function aplicarRespuesta(clienteId, userId, block, r, fotos, turno) {
 // opcionMenu: { titulo, descripcion } de la opción del menú de bienvenida (acción 'bot') que tocó: pide esa información, no comprar.
 // soloCierre: el cliente solo agradeció o se despidió (cierreService): tool_choice none, así nunca pasa a una persona ni escala por un "gracias".
 // Si Claude contesta [sin_respuesta] vuelve sinRespuesta: true (text = el de respuesta vacía, por si buildReply no lo acepta).
-async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false, reactivado = false, horasDesdeAnterior, opcionMenu = null, soloCierre = false } = {}) {
+// modoInformacion: antes tocó una opción de consulta del menú y todavía no dijo que quiere comprar (webhookController): sin link de compra.
+async function generateResponse(clienteId, userId, messages, { fueraDeHorario = false, reactivado = false, horasDesdeAnterior, opcionMenu = null, modoInformacion = false, soloCierre = false } = {}) {
   const conversationMessages = [...messages];
   const fotos = [];
   const negocio = await cliente.getNegocio(clienteId);
   const prov = herramientas.proveedorDe(clienteId, negocio);
   const man = await herramientas.manifiesto(prov, clienteId, negocio);
-  const turno = { pedidoCreado: false, consultoPedidos: false, escalado: false, negocio, prov, man, derivacion: null, boton: null, linkCompra: null, opcionMenu };
+  const turno = { pedidoCreado: false, consultoPedidos: false, escalado: false, negocio, prov, man, derivacion: null, boton: null, linkCompra: null, opcionMenu, modoInformacion, linkBloqueado: false };
   const toolsDelNegocio = herramientas.toolsDe(man, tools);
   // [prompt fijo con punto de caché, momento actual]: ver momentoActual().
   const systemPrompt = [
@@ -272,7 +273,9 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
     { type: 'text', text: momentoActual({ fueraDeHorario, reactivado, horasDesdeAnterior }) },
   ];
   if (opcionMenu) {
-    systemPrompt.push({ type: 'text', text: `El cliente tocó la opción «${opcionMenu.titulo}»${opcionMenu.descripcion ? ` (${opcionMenu.descripcion})` : ''} del menú: quiere esa información. Contestásela por chat (si te falta el recorrido o la fecha, preguntáselo). No le mandes el link de compra en esta respuesta.` });
+    systemPrompt.push({ type: 'text', text: `MODO INFORMACIÓN. El cliente tocó la opción «${opcionMenu.titulo}»${opcionMenu.descripcion ? ` (${opcionMenu.descripcion})` : ''} del menú: quiere esa información, no comprar. Dásela completa por chat con los datos de las tools (si te falta el recorrido o la fecha, preguntáselo). No llames enviar_link_compra: al final preguntale si quiere que le mandes el link para comprar.` });
+  } else if (modoInformacion) {
+    systemPrompt.push({ type: 'text', text: 'MODO INFORMACIÓN. Este cliente eligió en el menú una opción de consulta (no la de comprar) y todavía no dijo que quiere comprar: está pidiendo información. Contestale por chat lo que pregunta (horarios, precios, lugares libres, paradas, recorridos) con los datos de las tools. Preguntar si hay viajes, lugares o precios es pedir información, no comprar. No llames enviar_link_compra: al final preguntale si quiere que le mandes el link para comprar (si dice que sí, el sistema te deja mandarlo).' });
   }
   if (soloCierre) {
     systemPrompt.push({ type: 'text', text: 'El último mensaje del cliente solo cierra la charla (agradece, ok o se despide): contestá en una sola línea corta y cordial (por ejemplo "¡De nada! Cualquier cosa, escribime por acá."), sin preguntas, sin retomar temas y sin decir que consultás nada.' });
@@ -404,9 +407,23 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
       return { text, fotos: [], inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, derivacion: turno.derivacion };
     }
 
-    // Sale el botón con link (compra online o "Mi pasaje"). Se corta acá: el mensaje es el botón con el texto que armó el sistema.
+    // Lo que escribió junto con la tool (ej: los horarios y precios antes de pedir el link): va al cliente, no se pierde.
+    const textoVuelta = stickers.extraer(response.content.filter(b => b.type === 'text').map(b => b.text).join('\n')
+      .replace(MARCA_EQUIPO, '').replace(/https?:\/\/\S+/gi, '').trim());
+
+    // Sale el botón con link (compra online o "Mi pasaje"). Se corta acá: el mensaje es el botón con el texto que armó
+    // el sistema, y antes el texto que haya escrito en esta vuelta (textoAntes).
     if (turno.boton) {
-      return { text: turno.boton.cuerpo, fotos, inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, boton: turno.boton };
+      const textoAntes = textoVuelta.texto ? aWhatsApp(textoVuelta.texto) : '';
+      return { text: turno.boton.cuerpo, textoAntes, fotos, inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, boton: turno.boton };
+    }
+
+    // Modo información: escribió la respuesta y además pidió el link (bloqueado). Sale esa respuesta tal cual, sin otra vuelta
+    // (si no, la vuelta siguiente contesta solo "si quiere comprar, avíseme" y la información se pierde).
+    const soloLink = response.content.filter(b => b.type === 'tool_use').every(b => b.name === 'enviar_link_compra');
+    if (turno.linkBloqueado && soloLink && textoVuelta.texto) {
+      logs.info('link_bloqueado_modo_informacion', { clienteId, userId });
+      return { text: final(textoVuelta.texto), fotos, inputTokens, outputTokens, costoUsd: costoTotal, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana: null, sticker: man.stickers ? textoVuelta.sticker : null };
     }
   }
 

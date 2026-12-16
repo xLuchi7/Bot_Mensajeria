@@ -25,6 +25,11 @@ const MAX_TEXTO_CLAUDE = 2000;
 const RECLAMO_AUTO_CADA_MS = 6 * 60 * 60 * 1000;
 const ultimoReclamoAuto = new Map(); // `${clienteId}:${userId}` -> ms
 const ESPERA_DERIVACION_MS = 2500;
+// Modo información (pasajes): tocó en el menú una opción de consulta (acción bot / texto / escribir: Horarios y precios, Paradas,
+// Preguntame lo que sea...). Hasta que diga que quiere comprar (pasajes.quiereComprar), toque Comprar pasaje o pasen las horas de
+// conversación nueva, el link de compra no sale y Claude contesta la información (claudeService / pasajesService).
+const ACCIONES_INFORMACION = new Set(['bot', 'texto', 'escribir']);
+const modoInformacion = new Map(); // `${clienteId}:${userId}` -> ms
 
 // Red de seguridad: si el modelo no llama a la tool escalar_a_humano pero el
 // mensaje suena a reclamo, lo registramos igual — perder un reclamo real cuesta
@@ -457,6 +462,7 @@ async function responderLote(clienteId, phoneNumberId, userId, lote, marcarLeido
   }
   await enviarFotos(phoneNumberId, userId, respuesta.fotos);
   if (respuesta.boton) {
+    if (respuesta.textoAntes) await meta.sendWhatsAppMessage(phoneNumberId, userId, respuesta.textoAntes);
     await meta.sendWhatsAppCtaUrl(phoneNumberId, userId, respuesta.boton);
   }
   else if (respuesta.menu) {
@@ -599,6 +605,31 @@ async function responderOpcionMenu(clienteId, platform, userId, negocio, opcion,
   return null;
 }
 
+// Opción del menú: una de consulta prende el modo información, Comprar pasaje lo apaga.
+function anotarModoInformacion(clienteId, userId, opcion) {
+  const clave = `${clienteId}:${userId}`;
+  if (ACCIONES_INFORMACION.has(opcion.accion)) {
+    modoInformacion.delete(clave);
+    modoInformacion.set(clave, Date.now());
+    if (modoInformacion.size > 5000) modoInformacion.delete(modoInformacion.keys().next().value);
+  } else if (opcion.accion === 'compra') {
+    modoInformacion.delete(clave);
+  }
+}
+
+// ¿Sigue en modo información? Se apaga si ya pasaron las horas de conversación nueva o si este mensaje pide comprar
+// (o acepta el link que el bot le ofreció en ultimoDelBot).
+function enModoInformacion(clienteId, userId, text, ultimoDelBot) {
+  const clave = `${clienteId}:${userId}`;
+  const desde = modoInformacion.get(clave);
+  if (!desde) return false;
+  if (Date.now() - desde > config.conversation.horasConversacionNueva * 60 * 60 * 1000 || pasajes.quiereComprar(text, ultimoDelBot)) {
+    modoInformacion.delete(clave);
+    return false;
+  }
+  return true;
+}
+
 function reclamoAutoPermitido(clienteId, userId) {
   const clave = `${clienteId}:${userId}`;
   const ultimo = ultimoReclamoAuto.get(clave) || 0;
@@ -619,6 +650,7 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
 
   // Tocó una opción del menú de bienvenida: las que no necesitan a Claude se resuelven acá (ver menuService).
   const opcion = opcionId ? await menus.opcionElegida(clienteId, opcionId) : null;
+  if (opcion && esPasajes) anotarModoInformacion(clienteId, userId, opcion);
   if (opcion) {
     const respuestaOpcion = await responderOpcionMenu(clienteId, platform, userId, negocio, opcion, text);
     if (respuestaOpcion) {
@@ -672,7 +704,10 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
     const history = recortarHistorial(historial);
     marcarLeido?.();
     console.log(`[claude] Calling API for ${platform} user ${userId} (history: ${history.length} msgs)`);
-    const { text: reply, fotos, inputTokens, outputTokens, costoUsd, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton, sticker, sinRespuesta } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, soloCierre, horasDesdeAnterior: historial.horasDesdeAnterior, opcionMenu: opcion?.accion === 'bot' ? opcion : null });
+    const ultimoDelBot = [...historial].reverse().find(m => m.role === 'assistant' && typeof m.content === 'string')?.content || '';
+    const modoInfo = esPasajes && !opcion && enModoInformacion(clienteId, userId, text, ultimoDelBot);
+    if (modoInfo) logs.info('modo_informacion', { detalle: { mensaje: text.slice(0, 200) } });
+    const { text: reply, textoAntes, fotos, inputTokens, outputTokens, costoUsd, uso, escalado, pedidoCreado, consultoPedidos, revisionHumana, derivacion, boton, sticker, sinRespuesta } = await claude.generateResponse(clienteId, userId, history, { fueraDeHorario, reactivado, soloCierre, horasDesdeAnterior: historial.horasDesdeAnterior, opcionMenu: opcion?.accion === 'bot' ? opcion : null, modoInformacion: modoInfo });
     // Lo que costó ya se gastó en Anthropic: se descuenta aunque después no se mande.
     saldo.consumir(clienteId, costoUsd, { origen: 'WhatsApp', uso, referencia: userId });
     // Claude decidió no responder (reglasGenerales: cierre después de que atendió el equipo). Solo se acepta si el cliente
@@ -694,6 +729,8 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
       await conversation.addMessage(clienteId, userId, 'assistant', notaFotos(fotos), platform);
     }
     // El botón queda en el historial con una nota (y el link), para que Claude sepa que ya lo mandó.
+    // Lo que escribió antes del botón sale como un mensaje aparte (textoAntes) y queda en el historial.
+    if (boton && textoAntes) await conversation.addMessage(clienteId, userId, 'assistant', textoAntes, platform);
     await conversation.addMessage(clienteId, userId, 'assistant', boton ? `${reply}
 (Se envió el botón ${boton.tipo === 'compra' ? 'para comprar el pasaje online' : 'para ver el pasaje'}: ${boton.url})` : reply, platform, {
       inputTokens,
@@ -713,7 +750,7 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
       console.warn(`[pedido] Posible pedido "fantasma" — la respuesta suena a confirmación pero no se llamó crear_pedido: "${reply.slice(0, 80)}"`);
     }
 
-    return { text: reply, fotos, revisionHumana, derivacion, boton, sticker, modelo: config.anthropic.model, inputTokens, outputTokens, costoUsd };
+    return { text: reply, textoAntes: boton ? textoAntes : '', fotos, revisionHumana, derivacion, boton, sticker, modelo: config.anthropic.model, inputTokens, outputTokens, costoUsd };
   } catch (err) {
     // Antes acá se borraba todo el historial del número (DELETE en Mensajes) para
     // "resetear" la conversación, pero Mensajes es también el historial que ve el
