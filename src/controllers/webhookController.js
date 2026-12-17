@@ -523,10 +523,10 @@ async function seApagoMientrasTanto(clienteId, userId) {
 // De a una y en orden (si se mandan en paralelo WhatsApp las puede mezclar). Si
 // una falla (ej. URL caída) se sigue con las demás y con el texto igual.
 async function enviarFotos(phoneNumberId, userId, fotos = []) {
-  for (const { nombre, urls } of fotos) {
+  for (const { nombre, epigrafe, urls } of fotos) {
     for (const [i, url] of urls.entries()) {
       try {
-        await meta.sendWhatsAppImage(phoneNumberId, userId, url, i === 0 ? nombre : undefined);
+        await meta.sendWhatsAppImage(phoneNumberId, userId, url, i === 0 ? (epigrafe || nombre) : undefined);
       } catch (err) {
         console.error(`[whatsapp] No se pudo mandar una foto de "${nombre}" a ${userId}:`, err.message);
       }

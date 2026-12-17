@@ -213,7 +213,8 @@ async function aplicarRespuesta(clienteId, userId, block, r, fotos, turno) {
     for (const f of r.fotos) {
       const enviadas = fotos.reduce((n, x) => n + x.urls.length, 0);
       const urls = (Array.isArray(f?.urls) ? f.urls : []).filter(u => /^https:\/\//.test(u)).slice(0, Math.max(0, MAX_FOTOS_POR_RESPUESTA - enviadas));
-      if (urls.length) fotos.push({ nombre: String(f.nombre || ''), urls });
+      // `epigrafe` (opcional): el texto de la primera foto; si no viene, va el nombre.
+      if (urls.length) fotos.push({ nombre: String(f.nombre || ''), ...(f.epigrafe ? { epigrafe: String(f.epigrafe).slice(0, 1024) } : {}), urls });
     }
   }
   if (r.link?.url && /^https:\/\//.test(r.link.url)) turno.linkCompra = { url: r.link.url };
