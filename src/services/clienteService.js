@@ -163,6 +163,20 @@ async function getNegocio(clienteId) {
   return datos;
 }
 
+// Modelo de Claude que eligió el negocio en Configuración IA (Clientes.modeloIA). null = el de
+// CLAUDE_MODEL. Misma caché de 30 s que el contexto. Sin el SQL nuevo todavía, null.
+let sinProcedureModelo = false;
+const getModeloIA = conCache(async (clienteId) => {
+  if (sinProcedureModelo) return null;
+  try {
+    const result = await ejecutar('dbo.usp_Bot_ClienteModeloIA', { clienteId: [sql.Int, clienteId] });
+    return result.recordset[0]?.modeloIA || null;
+  } catch (err) {
+    if (/Could not find stored procedure/i.test(err.message)) { sinProcedureModelo = true; return null; }
+    throw err;
+  }
+});
+
 // Pausa el bot en un chat sin marcarlo como revisión humana (ej. derivación de una venta a una persona).
 async function pausarChat(clienteId, userId, por) {
   await ejecutar('dbo.usp_Bot_ChatPausar', {
@@ -172,4 +186,4 @@ async function pausarChat(clienteId, userId, por) {
   });
 }
 
-module.exports = { resolveClienteIdByPhone, resolverCliente, clientePorWaba, getContextoNegocio, getAprendizajes, getEmail, botPuedeResponder, guardarPhoneNumberId, getDatosEnvio, guardarNombrePerfil, minutosDesdeCliente, getNegocio, pausarChat };
+module.exports = { resolveClienteIdByPhone, resolverCliente, clientePorWaba, getContextoNegocio, getAprendizajes, getEmail, botPuedeResponder, guardarPhoneNumberId, getDatosEnvio, guardarNombrePerfil, minutosDesdeCliente, getNegocio, pausarChat, getModeloIA };

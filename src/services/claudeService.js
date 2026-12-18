@@ -10,7 +10,7 @@ const logs = require('./logService');
 const pasajes = require('./pasajesService');
 const herramientas = require('./herramientasService');
 const { ejecutar: ejecutarSql, sql } = require('./db');
-const { costoUsd } = require('../config/precios');
+const { costoUsd, MODELOS_ELEGIBLES } = require('../config/precios');
 const { aWhatsApp } = require('./formatoWhatsApp');
 const stickers = require('./stickerService');
 
@@ -268,6 +268,10 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
   const man = await herramientas.manifiesto(prov, clienteId, negocio);
   const turno = { pedidoCreado: false, consultoPedidos: false, escalado: false, negocio, prov, man, derivacion: null, boton: null, linkCompra: null, opcionMenu, modoInformacion, linkBloqueado: false };
   const toolsDelNegocio = herramientas.toolsDe(man, tools);
+  // Modelo del negocio (Configuración IA del portal); si no eligió o no es uno permitido, el de CLAUDE_MODEL.
+  // Ante un error de base responde igual con el de siempre.
+  const elegido = await cliente.getModeloIA(clienteId).catch(() => null);
+  const modelo = MODELOS_ELEGIBLES.includes(elegido) ? elegido : config.anthropic.model;
   // [prompt fijo con punto de caché, momento actual]: ver momentoActual().
   const systemPrompt = [
     { type: 'text', text: await buildSystemPrompt(clienteId, man), cache_control: { type: 'ephemeral' } },
@@ -293,7 +297,7 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
   let outputTokens = 0;
   let costoTotal = 0;
   // Uso por separado para el detalle del Saldo de IA (SaldoConsumos): modelo y tokens de todas las vueltas.
-  const uso = { modelo: config.anthropic.model, entrada: 0, salida: 0, cacheEscritura: 0, cacheLectura: 0 };
+  const uso = { modelo, entrada: 0, salida: 0, cacheEscritura: 0, cacheLectura: 0 };
   let escalado = false;
   let pedidoCreado = false;
   let consultoPedidos = false;
@@ -303,7 +307,7 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
     let response;
     try {
       response = await client.messages.create({
-        model: config.anthropic.model,
+        model: modelo,
         max_tokens: config.anthropic.maxTokens,
         output_config: { effort: config.anthropic.effort },
         // Caché: las tools y el prompt fijo (punto de caché en systemPrompt[0]) son iguales
@@ -319,7 +323,7 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
     } catch (err) {
       logs.error('claude_error', {
         clienteId, userId,
-        modelo: config.anthropic.model,
+        modelo,
         duracionMs: Date.now() - inicio,
         detalle: { vuelta: i + 1, status: err.status ?? null, tipo: err.error?.error?.type ?? err.name, mensaje: err.message, requestId: err.requestID ?? err.request_id ?? null },
       });
@@ -327,11 +331,11 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
     }
 
     const u = response.usage || {};
-    const costo = costoUsd(response.model || config.anthropic.model, u);
+    const costo = costoUsd(response.model || modelo, u);
     inputTokens += (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
     outputTokens += u.output_tokens || 0;
     if (costo != null) costoTotal += costo;
-    uso.modelo = response.model || config.anthropic.model;
+    uso.modelo = response.model || modelo;
     uso.entrada += u.input_tokens || 0;
     uso.salida += u.output_tokens || 0;
     uso.cacheEscritura += u.cache_creation_input_tokens || 0;
@@ -341,7 +345,7 @@ async function generateResponse(clienteId, userId, messages, { fueraDeHorario = 
     // las filas 'claude_llamada' se obtiene el gasto real).
     logs.registrar(response.stop_reason === 'max_tokens' || response.stop_reason === 'refusal' ? 'warn' : 'info', 'claude_llamada', {
       clienteId, userId,
-      modelo: response.model || config.anthropic.model,
+      modelo: response.model || modelo,
       inputTokens: u.input_tokens || 0,
       outputTokens: u.output_tokens || 0,
       cacheLecturaTokens: u.cache_read_input_tokens || 0,

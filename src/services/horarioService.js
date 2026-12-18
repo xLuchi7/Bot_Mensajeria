@@ -1,5 +1,6 @@
-// Horario de atención del bot por Cliente (Clientes.horarioBotDesde / horarioBotHasta, hora
-// de Argentina; NULL = responde las 24 hs). Fuera de horario el mensaje se guarda igual (lo
+// Horario de atención del bot por Cliente (Clientes.horarioBotTramos "08:00-13:00,16:00-21:00", hasta 5
+// tramos; sin esa columna, horarioBotDesde / horarioBotHasta; hora de Argentina; NULL = responde las 24 hs).
+// Cada apertura (inicio de un tramo) barre lo que llegó desde el cierre anterior. Fuera de horario el mensaje se guarda igual (lo
 // ve el portal) pero no se responde. A la hora de apertura se buscan en la base los chats
 // que quedaron con mensajes sin responder desde el cierre y se responden con la cola normal
 // (colaChatService), así Claude lee todo el historial y contesta una sola vez a todo junto.
@@ -15,8 +16,29 @@ const DIA_MIN = 24 * 60;
 const CACHE_MS = 30 * 1000;
 const REVISAR_CADA_MS = 30 * 1000;
 
-let cache = { hasta: 0, horarios: new Map() }; // clienteId -> { desde, hasta, phoneNumberId }
+let cache = { hasta: 0, horarios: new Map() }; // clienteId -> { abiertos, phoneNumberId }
 let sinProcedure = false;
+
+// Tramos "HH:MM-HH:MM,..." -> [[desdeMin, hastaMin], ...] (los inválidos o vacíos se ignoran).
+function leerTramos(texto) {
+  const min = hm => {
+    const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hm);
+    return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  };
+  return String(texto || '').split(',').map(t => t.trim().split('-').map(min))
+    .filter(([d, h]) => d != null && h != null && d !== h);
+}
+
+// Minutos del día en que el bot responde (Uint8Array de 1440). Un tramo con desde > hasta cruza la medianoche.
+// null si no hay tramos o si cubren el día entero (= 24 hs, sin horario).
+function minutosAbiertos(tramos) {
+  if (!tramos.length) return null;
+  const abiertos = new Uint8Array(DIA_MIN);
+  for (const [desde, hasta] of tramos) {
+    for (let m = desde; m !== hasta; m = (m + 1) % DIA_MIN) abiertos[m] = 1;
+  }
+  return abiertos.every(Boolean) ? null : abiertos;
+}
 
 async function horarios() {
   if (sinProcedure || cache.hasta > Date.now()) return cache.horarios;
@@ -24,8 +46,11 @@ async function horarios() {
     const r = await ejecutar('dbo.usp_Bot_ClientesHorario', {});
     const mapa = new Map();
     for (const f of r.recordset) {
-      if (f.desdeMin == null || f.hastaMin == null || f.desdeMin === f.hastaMin) continue;
-      mapa.set(f.id, { desde: f.desdeMin, hasta: f.hastaMin, phoneNumberId: f.whatsappPhoneNumberId || null });
+      const tramos = f.tramos ? leerTramos(f.tramos)
+        : (f.desdeMin == null || f.hastaMin == null || f.desdeMin === f.hastaMin ? [] : [[f.desdeMin, f.hastaMin]]);
+      const abiertos = minutosAbiertos(tramos);
+      if (!abiertos) continue;
+      mapa.set(f.id, { abiertos, phoneNumberId: f.whatsappPhoneNumberId || null });
     }
     cache = { hasta: Date.now() + CACHE_MS, horarios: mapa };
   } catch (err) {
@@ -41,15 +66,19 @@ async function horarios() {
 }
 
 // Estado del horario en un momento dado.
-// { abierto, aperturaMs: cuándo abrió por última vez, cierreMs: cuándo cerró antes de esa apertura }
-function estado({ desde, hasta }, ahoraMs = Date.now()) {
+// { abierto, aperturaMs: cuándo abrió el tramo en curso, cierreMs: cuándo cerró el tramo anterior }
+// (aperturaMs / cierreMs solo con el bot abierto).
+function estado({ abiertos }, ahoraMs = Date.now()) {
   const local = ahoraMs + OFFSET_ARGENTINA_MS;
   const minuto = Math.floor(local / 60000) % DIA_MIN;
-  const abierto = desde < hasta ? minuto >= desde && minuto < hasta : minuto >= desde || minuto < hasta;
-  const desdeApertura = (minuto - desde + DIA_MIN) % DIA_MIN; // minutos desde la última apertura
+  const en = m => abiertos[((m % DIA_MIN) + DIA_MIN) % DIA_MIN] === 1;
+  if (!en(minuto)) return { abierto: false };
+  let desdeApertura = 0; // minutos abiertos seguidos antes del actual
+  while (desdeApertura < DIA_MIN && en(minuto - desdeApertura - 1)) desdeApertura++;
+  let cerrado = 0; // cuánto duró el cierre antes de esta apertura
+  while (cerrado < DIA_MIN && !en(minuto - desdeApertura - 1 - cerrado)) cerrado++;
   const aperturaMs = ahoraMs - (local % 60000) - desdeApertura * 60000;
-  const cerrado = (desde - hasta + DIA_MIN) % DIA_MIN; // cuánto dura el cierre
-  return { abierto, aperturaMs, cierreMs: aperturaMs - cerrado * 60000 };
+  return { abierto: true, aperturaMs, cierreMs: aperturaMs - cerrado * 60000 };
 }
 
 // true si el bot le puede responder ahora a este Cliente. Ante cualquier duda, responde.
@@ -244,4 +273,4 @@ function iniciar(responder) {
   setInterval(vuelta, REVISAR_CADA_MS).unref();
 }
 
-module.exports = { estaAbierto, iniciar, estado, ultimaRafaga };
+module.exports = { estaAbierto, iniciar, estado, ultimaRafaga, leerTramos, minutosAbiertos };

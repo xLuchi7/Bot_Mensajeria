@@ -16,6 +16,11 @@ const PRECIOS = {
   'claude-opus-5': { entrada: 5, salida: 25, leerCache: 0.50, escribirCache: 6.25 },
 };
 
+// Modelos que cada negocio puede elegir en Configuración IA del portal (Clientes.modeloIA).
+// Un valor que no esté acá se ignora y se usa CLAUDE_MODEL. La misma lista está en el
+// portal (src/services/modeloIAService.js): si se agrega uno, agregarlo en los dos.
+const MODELOS_ELEGIBLES = ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'];
+
 // "claude-haiku-4-5-20251001" usa el precio de "claude-haiku-4-5".
 function precioDe(modelo) {
   if (PRECIOS[modelo]) return PRECIOS[modelo];
@@ -38,4 +43,4 @@ function costoUsd(modelo, usage = {}) {
   return (entrada * t.entrada + salida * t.salida + leer * t.leerCache + escribir * t.escribirCache) / 1e6;
 }
 
-module.exports = { PRECIOS, costoUsd };
+module.exports = { PRECIOS, MODELOS_ELEGIBLES, costoUsd };

@@ -735,7 +735,7 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
 (Se envió el botón ${boton.tipo === 'compra' ? 'para comprar el pasaje online' : 'para ver el pasaje'}: ${boton.url})` : reply, platform, {
       inputTokens,
       outputTokens,
-      modelo: config.anthropic.model,
+      modelo: uso?.modelo || config.anthropic.model,
     });
     console.log(`[claude] Response for ${userId}: "${reply.slice(0, 80)}" (tokens in=${inputTokens} out=${outputTokens})`);
 
@@ -750,7 +750,7 @@ async function buildReply(clienteId, platform, userId, text, { marcarLeido, fuer
       console.warn(`[pedido] Posible pedido "fantasma" — la respuesta suena a confirmación pero no se llamó crear_pedido: "${reply.slice(0, 80)}"`);
     }
 
-    return { text: reply, textoAntes: boton ? textoAntes : '', fotos, revisionHumana, derivacion, boton, sticker, modelo: config.anthropic.model, inputTokens, outputTokens, costoUsd };
+    return { text: reply, textoAntes: boton ? textoAntes : '', fotos, revisionHumana, derivacion, boton, sticker, modelo: uso?.modelo || config.anthropic.model, inputTokens, outputTokens, costoUsd };
   } catch (err) {
     // Antes acá se borraba todo el historial del número (DELETE en Mensajes) para
     // "resetear" la conversación, pero Mensajes es también el historial que ve el
